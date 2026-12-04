@@ -176,7 +176,7 @@ export class AppticsNetworkClient {
     endDate?: string,
     appVersion?: string
   ): Promise<unknown> {
-    const accessToken = this.getAccessToken();
+    const accessToken = await this.getAccessToken();
 
     const startAndEndDate = this.getStartAndEndDate(startDate, endDate);
     
@@ -189,7 +189,7 @@ export class AppticsNetworkClient {
       queryParams.set("appversion", appVersion)
     }
 
-    return await this.httpRequest(`${this.appticsUri}cx/api/v1/crash/${uniqueId}/summarywithtrace?${queryParams}`, {
+    return await this.httpRequest(`${this.appticsUri}cx/api/v1/crash/${encodeURIComponent(uniqueId)}/summarywithtrace?${queryParams}`, {
       headers: {
         Authorization: `Zoho-oauthtoken ${accessToken}`,
         projectid: projectId,

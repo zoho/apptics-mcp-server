@@ -74,7 +74,7 @@ Defaults to all supported platforms when omitted.`
         UsersCount: z.string(),
         DevicesCount: z.string(),
         Exception: z.string()
-      })
+      }).passthrough()
     )
   }
 }, async({ portalId, projectId, startDate, endDate, appVersion, platform, mode, offset, limit}) => {
