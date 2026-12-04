@@ -166,7 +166,7 @@ export class AppticsNetworkClient {
     endDate?: string,
     appVersion?: string
   ): Promise<unknown> {
-    const accessToken = this.getAccessToken();
+    const accessToken = await this.getAccessToken();
 
     const startAndEndDate = this.getStartAndEndDate(startDate, endDate);
     
