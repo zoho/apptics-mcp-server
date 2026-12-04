@@ -3,6 +3,7 @@ import * as fs from 'fs/promises';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { findPbxprojFile, genId, openProject, getNativeTargets } from './utils';
+import { assertSafeBuildPhaseArgs } from '../injectionGuards';
 
 const execFileAsync = promisify(execFile);
 
@@ -83,6 +84,14 @@ export function buildSPMScriptCommand(params: {
     appGroupIdentifier,
     uploadFrameworks
   } = params;
+
+  // Injection guard (CWE-78): these values are spliced into a shell script Xcode runs on every build.
+  assertSafeBuildPhaseArgs({
+    'config.uploadSymbolsConfigurations': uploadSymbolsConfigurations,
+    'config.configFilePath': configFilePath,
+    'config.appGroupIdentifier': appGroupIdentifier,
+    'config.uploadFrameworks': uploadFrameworks
+  });
 
   let scriptCmd = `SCRIPT_PATH=$(find "$HOME/Library/Developer/Xcode/DerivedData" -name "run" -path "*/SourcePackages/checkouts/Apptics*" | head -1); if [ -n "$SCRIPT_PATH" ]; then sh "$SCRIPT_PATH" --upload-symbols-for-configurations="${uploadSymbolsConfigurations}"`;
   

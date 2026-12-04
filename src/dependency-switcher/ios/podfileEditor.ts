@@ -9,6 +9,8 @@ import { promisify } from 'util';
 import { fileExists } from '../../sdk-integration/ios/utils';
 import { getBuildSettings } from '../../sdk-integration/ios/xcodeProjectParser';
 import { getMinDeploymentTarget } from '../../sdk-integration/ios/pbxprojUtils';
+import { assertValidPodNames, rubyStringLiteral } from '../../sdk-integration/injectionGuards';
+import { APPTICS_POST_INSTALL_HOOK_LINES } from '../../sdk-integration/ios/podfilePostInstall';
 import type { ApplePlatform } from '../../sdk-integration/ios/xcodeProjectParser';
 import type { IOSLanguage } from './types';
 
@@ -77,7 +79,7 @@ function splitLines(s: string): string[] {
 function isTargetDoLine(line: string, targetName: string): boolean {
   const t = line.trim();
   if (!t.startsWith('target')) return false;
-  const q1 = "'" + targetName + "'";
+  const q1 = rubyStringLiteral(targetName);
   const q2 = '"' + targetName + '"';
   if (!t.includes(q1) && !t.includes(q2)) return false;
   return t.includes(' do') || t.endsWith(' do');
@@ -124,7 +126,7 @@ function ensurePlatformLine(content: string, platform: ApplePlatform, defaultVer
   }
   if (hasPlatform) return content;
   const insertAt = lastSourceIdx >= 0 ? lastSourceIdx + 1 : (firstTargetIdx >= 0 ? firstTargetIdx : 0);
-  lines.splice(insertAt, 0, `platform ${podPlatform}, '${defaultVersion}'`, '');
+  lines.splice(insertAt, 0, `platform ${podPlatform}, ${rubyStringLiteral(defaultVersion)}`, '');
   return lines.join('\n');
 }
 
@@ -218,20 +220,10 @@ async function addAppticsPodToPodfileTextBased(
 ): Promise<void> {
   let content = await fs.readFile(podfilePath, 'utf-8');
 
-  // Ensure $apptics_version exists
+  // Respect a version the project already pins via $apptics_version; otherwise add the pods
+  // unpinned so `pod install` resolves the latest release (same as a fresh integration).
   const hasAppticsVersion =
     content.includes('$apptics_version=') || content.includes("$apptics_version =");
-  if (!hasAppticsVersion) {
-    const idx = content.indexOf('workspace ');
-    if (idx >= 0) {
-      const endOfLine = content.indexOf('\n', idx);
-      const insertAt = endOfLine < 0 ? content.length : endOfLine;
-      content =
-        content.slice(0, insertAt) +
-        "\n\n$apptics_version = '3.3.9'" +
-        content.slice(insertAt);
-    }
-  }
 
   // Ensure platform line exists (prevents CocoaPods warning -> failure in some envs)
   const projectDir = path.dirname(podfilePath);
@@ -248,7 +240,7 @@ async function addAppticsPodToPodfileTextBased(
   const extensionPod =
     podNamesToAdd.find((p) => p.toLowerCase() === 'appticsextension') ||
     (hasExtensionPod ? 'AppticsExtension' : null);
-  const versionExpr = hasAppticsVersion ? '$apptics_version' : "'3.3.9'";
+  const versionSuffix = hasAppticsVersion ? ', $apptics_version' : '';
   const podSourceSuffix = getAppticsPodSourceSuffix(content);
 
   // Find main app target: exclude intents, widgets, extensions, tests.
@@ -294,7 +286,7 @@ async function addAppticsPodToPodfileTextBased(
   // Insert main Apptics pods into the main app target
   if (mainPods.length > 0 && !mainTargetAlreadyHasApptics && mainTargetLineIdx >= 0) {
     const podLines = mainPods
-      .map((p) => `    pod '${p}', ${versionExpr}${podSourceSuffix}`)
+      .map((p) => `    pod ${rubyStringLiteral(p)}${versionSuffix}${podSourceSuffix}`)
       .join('\n');
     const scriptPhase =
       '    script_phase :name => \'Apptics pre build\', :script => \'sh "./Pods/Apptics-SDK/scripts/run" --upload-symbols-for-configurations="Release, Appstore" --config-file-path="${ZA_APPTICS_PATH}" --app-group-identifier="${ZA_WIDGET_APP_GROUP_ID}"\', :execution_position => :before_compile';
@@ -311,7 +303,7 @@ async function addAppticsPodToPodfileTextBased(
     for (let i = 0; i < extLines.length; i++) {
       const t = (extLines[i] ?? '').trim();
       if (t.startsWith('def ') && t.includes('extension_common')) {
-        extLines.splice(i + 1, 0, `  pod '${extensionPod}', ${versionExpr}`);
+        extLines.splice(i + 1, 0, `  pod ${rubyStringLiteral(extensionPod)}${versionSuffix}`);
         content = extLines.join('\n');
         break;
       }
@@ -342,6 +334,8 @@ export async function addAppticsPodToPodfile(
 ): Promise<void> {
   const sdkPod = language === 'swift' ? 'Apptics-Swift' : 'Apptics-SDK';
   const podsToAdd = (podNamesToAdd?.length ?? 0) > 0 ? podNamesToAdd! : [sdkPod];
+  // Injection guard (CWE-94): pod names are spliced into Podfile Ruby source.
+  assertValidPodNames(podsToAdd, 'pod names');
   const resolved = path.resolve(podfilePath);
   const projectDir = path.dirname(resolved);
   const exists = await fileExists(resolved);
@@ -568,36 +562,41 @@ function dependencyName(dep: PodDependency): string | undefined {
   return undefined;
 }
 
-function renderPodfile(podfile: PodfileJSON, platform: ApplePlatform, deploymentVersion: string): string {
+/**
+ * Render a Podfile from its JSON form. The Podfile is Ruby source that CocoaPods evaluates,
+ * so every embedded value goes through `rubyStringLiteral` (see injectionGuards.ts).
+ * @internal Exported for scripts/test-podfile-injection.mjs.
+ */
+export function renderPodfile(podfile: PodfileJSON, platform: ApplePlatform, deploymentVersion: string): string {
   const podPlatform = platform === 'macos' ? ':osx' : ':ios';
   const platformKey = platform === 'macos' ? 'osx' : 'ios';
   const lines: string[] = [];
   lines.push(`source 'https://github.com/CocoaPods/Specs.git'`);
   lines.push('');
-  lines.push(`platform ${podPlatform}, '${deploymentVersion}'`);
+  lines.push(`platform ${podPlatform}, ${rubyStringLiteral(deploymentVersion)}`);
   lines.push('');
 
   const renderTarget = (def: PodTargetDefinition, indent: string) => {
-    lines.push(`${indent}target '${def.name}' do`);
+    lines.push(`${indent}target ${rubyStringLiteral(def.name)} do`);
     const inner = `${indent}  `;
     if (def.uses_frameworks) {
       lines.push(`${inner}use_frameworks!`);
     }
     const defVersion = def.platform?.[platformKey];
     if (defVersion) {
-      lines.push(`${inner}platform ${podPlatform}, '${defVersion}'`);
+      lines.push(`${inner}platform ${podPlatform}, ${rubyStringLiteral(defVersion)}`);
     }
     for (const dep of def.dependencies ?? []) {
       const name = dependencyName(dep);
       if (name) {
-        lines.push(`${inner}pod '${name}'`);
+        lines.push(`${inner}pod ${rubyStringLiteral(name)}`);
       }
     }
     for (const phase of def.script_phases ?? []) {
-      const name = phase.name ?? '';
-      const script = phase.script ?? '';
+      const name = String(phase.name ?? '');
+      const script = String(phase.script ?? '');
       lines.push(
-        `${inner}script_phase :name => '${name}', :script => '${String(script).split("'").join("\\'")}', :execution_position => :before_compile`
+        `${inner}script_phase :name => ${rubyStringLiteral(name)}, :script => ${rubyStringLiteral(script)}, :execution_position => :before_compile`
       );
 }
     for (const child of def.children ?? []) {
@@ -611,7 +610,8 @@ function renderPodfile(podfile: PodfileJSON, platform: ApplePlatform, deployment
     renderTarget(def, '');
     lines.push('');
     }
-    
+  lines.push(...APPTICS_POST_INSTALL_HOOK_LINES);
+
   return lines.join('\n').trim() + '\n';
     }
     

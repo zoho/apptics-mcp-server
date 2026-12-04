@@ -5,7 +5,7 @@ import { findPbxprojFile } from './utils';
 import { assertTargetHasProductDependency, normalizeTargets } from './pbxprojUtils';
 import { isFileSystemSyncedProject } from './xcodeProjectParser';
 import { buildSPMScriptCommand, addBuildScriptPhaseWithRuby } from './buildScriptPhase';
-import { addAppticsSPMToProject } from '../../dependency-switcher/ios/spmEditor';
+import { addAppticsSPMToProject, getAppticsSPMMinimumVersion } from '../../dependency-switcher/ios/spmEditor';
 import { getSPMProductNamesForTarget } from './appticsOptionalModules';
 
 const execAsync = promisify(exec);
@@ -15,7 +15,8 @@ const execFileAsync = promisify(execFile);
 async function addSPMPackageWithRuby(
   projectPath: string,
   targetName: string,
-  productNames: string[]
+  productNames: string[],
+  minimumVersion: string
 ): Promise<void> {
   if (productNames.length === 0) return;
   const pbxprojPath = await findPbxprojFile(projectPath);
@@ -24,6 +25,7 @@ async function addSPMPackageWithRuby(
     require 'xcodeproj'
     proj_path = ARGV.shift
     target_name = ARGV.shift
+    minimum_version = ARGV.shift
     product_names = ARGV
     
     project = Xcodeproj::Project.open(proj_path)
@@ -35,7 +37,7 @@ async function addSPMPackageWithRuby(
     unless pkg_ref
       pkg_ref = project.new(Xcodeproj::Project::Object::XCRemoteSwiftPackageReference)
       pkg_ref.repositoryURL = repo_url
-      pkg_ref.requirement = { 'kind' => 'upToNextMajorVersion', 'minimumVersion' => '3.0.0' }
+      pkg_ref.requirement = { 'kind' => 'upToNextMajorVersion', 'minimumVersion' => minimum_version }
       project.root_object.package_references << pkg_ref
     end
     
@@ -51,7 +53,7 @@ async function addSPMPackageWithRuby(
     
     project.save
   `;
-  await execFileAsync('ruby', ['-e', script, xcodeprojPath, targetName, ...productNames], {
+  await execFileAsync('ruby', ['-e', script, xcodeprojPath, targetName, minimumVersion, ...productNames], {
     cwd: projectPath,
     maxBuffer: 5 * 1024 * 1024
   });
@@ -111,10 +113,11 @@ export async function addSPMPackage(params: {
   const usesFsSync = await isFileSystemSyncedProject(projectPath);
 
   if (usesFsSync) {
+    const minimumVersion = await getAppticsSPMMinimumVersion();
     for (const tgt of targets) {
       const products = targetProductMap[tgt];
       if (products?.length) {
-        await addSPMPackageWithRuby(projectPath, tgt, products);
+        await addSPMPackageWithRuby(projectPath, tgt, products, minimumVersion);
       }
     }
   } else {

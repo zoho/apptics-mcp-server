@@ -22,15 +22,21 @@ export async function addAppticsImport(params: {
     const safeEntryPath = await resolveContainedPath(projectPath, entryFilePath);
     let content = await fs.readFile(safeEntryPath, 'utf-8');
     
-    const moduleName = packageManager === 'spm' 
+    const moduleName = packageManager === 'spm'
       ? (spmProductName || 'Apptics')
       : 'Apptics';
-    const importStatement = language === 'swift'
-      ? `import ${moduleName}`
-      : '#import <Apptics/Apptics.h>';
+    // The generated initialization uses AppticsConfig members, which are defined in the `Apptics`
+    // module. An SPM product module (e.g. AppticsAnalytics) only re-exports it transitively, and
+    // Swift's MemberImportVisibility (on in new Xcode templates) requires the defining module to be
+    // imported directly, so import `Apptics` alongside the product module.
+    const coreImports = language === 'swift'
+      ? Array.from(new Set([`import ${moduleName}`, 'import Apptics']))
+      : ['#import <Apptics/Apptics.h>'];
+    const existingLines = new Set(content.split('\n').map((line) => line.trim()));
+    const missingImports = coreImports.filter((statement) => !existingLines.has(statement));
 
     let modified = false;
-    if (!content.includes(importStatement)) {
+    if (missingImports.length > 0) {
       const lines = content.split('\n');
       let lastImportLine = -1;
       for (let i = 0; i < lines.length; i++) {
@@ -40,10 +46,10 @@ export async function addAppticsImport(params: {
         if (language === 'objc' && line.startsWith('#import ')) lastImportLine = i;
       }
       if (lastImportLine >= 0) {
-        lines.splice(lastImportLine + 1, 0, importStatement);
+        lines.splice(lastImportLine + 1, 0, ...missingImports);
         content = lines.join('\n');
       } else {
-        content = importStatement + '\n' + content;
+        content = missingImports.join('\n') + '\n' + content;
       }
       modified = true;
     }

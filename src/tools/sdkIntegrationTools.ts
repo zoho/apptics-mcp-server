@@ -5,12 +5,16 @@ import path from "path";
 import type { Dirent } from "fs";
 import { getAppticsClient, getAppticsSdkConfigClient } from "../appticsConfig.js";
 import { resolveContainedPath } from "../sdk-integration/pathContainment.js";
+import { BUILD_PHASE_ARG_RULE, POD_NAME_PATTERN, POD_NAME_RULE, isSafeBuildPhaseArg } from "../sdk-integration/injectionGuards.js";
 import { completeIOSIntegration, verifyAppticsIntegration } from "../sdk-integration/ios/index.js";
 import { validateOptionalModuleIds, OPTIONAL_MODULE_IDS } from "../sdk-integration/ios/appticsOptionalModules.js";
 import { switchAppticsDependency } from "../dependency-switcher/ios/switcher.js";
 import { detectAppticsDependency } from "../dependency-switcher/ios/detectors.js";
 import type { IOSLanguage, TargetSelection } from "../dependency-switcher/ios/types.js";
 import type { AppEntryPoint } from "../sdk-integration/ios/pbxprojUtils.js";
+
+/** A value embedded in the generated "Apptics pre build" shell script phase (see injectionGuards.ts). */
+const buildPhaseArg = z.string().refine(isSafeBuildPhaseArg, { message: `Invalid value. ${BUILD_PHASE_ARG_RULE}.` });
 
 type IntegrationHints = {
   projectPath: string;
@@ -388,7 +392,9 @@ async function fetchAllIosAppSelectionOptions(
   platformFilter: AppPlatformFilter = "ios",
   onlyPortalId?: string,
   onlyProjectId?: string,
-  includeDeleted = false
+  includeDeleted = false,
+  /** Receives one entry per project whose app list could not be fetched (those projects are skipped). */
+  failures?: string[]
 ): Promise<IosAppSelectionOption[]> {
   const options: IosAppSelectionOption[] = [];
   const client = getAppticsClient();
@@ -414,7 +420,9 @@ async function fetchAllIosAppSelectionOptions(
           platform: app.platform
         });
       }
-    } catch {
+    } catch (error) {
+      const message = String(error instanceof Error ? error.message : error).replace(/\s+/g, " ").trim();
+      failures?.push(`${project.portalName} / ${project.projectName}: ${message}`);
       continue;
     }
   }
@@ -426,10 +434,15 @@ async function resolveProjectSelectionByAppAaid(appAaid: number): Promise<{
   portalId: string;
   projectId: string;
 }> {
-  const options = await fetchAllIosAppSelectionOptions("all", undefined, undefined, true);
+  const failures: string[] = [];
+  const options = await fetchAllIosAppSelectionOptions("all", undefined, undefined, true, failures);
   const matches = options.filter((option) => option.aaid === appAaid);
   if (matches.length === 0) {
-    throw new Error(`No app found for appAaid: ${appAaid}`);
+    // A failed project lookup may be the one holding this app; say so instead of claiming it does not exist.
+    const lookupNote = failures.length > 0
+      ? ` Could not list apps for ${failures.length} project(s), so it may be in one of them. First error: ${failures[0]}`
+      : "";
+    throw new Error(`No app found for appAaid: ${appAaid}.${lookupNote}`);
   }
   const uniquePairs = new Map<string, { portalId: string; projectId: string }>();
   for (const match of matches) {
@@ -1295,15 +1308,15 @@ This is a complete, automated integration tool that modifies Xcode project files
       useAppticsManagerWrapper: z.boolean().optional().describe("Use AppticsManager shared wrapper for initialization/tracking. Defaults to true when createAppticsManagerFile is true."),
       optionalModules: z.array(z.string()).optional().describe(`Optional Apptics module ids to add (dependencies + AppticsManager extensions). Valid ids: ${OPTIONAL_MODULE_IDS.join(", ")}. Example: ["remoteConfig", "feedbackKit", "rateUs"].`),
       notificationServiceExtensionTargetNames: z.array(z.string()).optional().describe("When using optionalModules including 'notificationServiceExtension', list the Notification Service Extension target name(s) here so the NSE pod is added only to those targets. Main app targets get other optional pods; NSE targets get only AppticsNotificationServiceExtension."),
-      additionalCocoaPods: z.array(z.string()).optional().describe("Extra CocoaPods pod names to add to every main app target (e.g. missing or private pods). Example: [\"SomePrivatePod\", \"AppticsNotificationServiceExtension\"] when you need pods not in the optional modules list."),
+      additionalCocoaPods: z.array(z.string().regex(POD_NAME_PATTERN, `Invalid pod name. ${POD_NAME_RULE}.`)).optional().describe("Extra CocoaPods pod names to add to every main app target (e.g. missing or private pods). Example: [\"SomePrivatePod\", \"AppticsNotificationServiceExtension\"] when you need pods not in the optional modules list."),
       config: z.object({
         sendDataOnMobileNetworkByDefault: z.boolean().optional().default(true).describe("Allow SDK to send data over mobile network"),
         trackOnByDefault: z.boolean().optional().default(true).describe("Enable tracking by default before user consent"),
         anonymousType: z.enum(["pseudoAnonymous", "nonAnonymous"]).optional().default("pseudoAnonymous").describe("Type of tracking (pseudoAnonymous or nonAnonymous)"),
-        uploadSymbolsConfigurations: z.string().optional().default("Release, Appstore").describe("Comma-separated build configurations for dSYM upload (e.g., 'Release, Appstore')"),
-        appGroupIdentifier: z.string().optional().describe("Optional app group identifier if app extensions are used"),
-        uploadFrameworks: z.string().optional().describe("Optional comma-separated list of third-party frameworks for dSYM upload (e.g., 'AFNetworking, SwiftyJSON')"),
-        configFilePath: z.string().optional().describe("Optional custom path to apptics-config.plist if not in project root")
+        uploadSymbolsConfigurations: buildPhaseArg.optional().default("Release, Appstore").describe("Comma-separated build configurations for dSYM upload (e.g., 'Release, Appstore')"),
+        appGroupIdentifier: buildPhaseArg.optional().describe("Optional app group identifier if app extensions are used"),
+        uploadFrameworks: buildPhaseArg.optional().describe("Optional comma-separated list of third-party frameworks for dSYM upload (e.g., 'AFNetworking, SwiftyJSON')"),
+        configFilePath: buildPhaseArg.optional().describe("Optional custom path to apptics-config.plist if not in project root")
       }).optional()
     }
   }, async({

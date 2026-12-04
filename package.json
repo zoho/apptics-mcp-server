@@ -6,7 +6,9 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc",
-    "test:symlink-containment": "npm run build && node scripts/test-symlink-containment.mjs"
+    "test:symlink-containment": "npm run build && node scripts/test-symlink-containment.mjs",
+    "test:podfile-injection": "npm run build && node scripts/test-podfile-injection.mjs",
+    "test:podfile-preservation": "npm run build && node scripts/test-podfile-preservation.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.19.1",

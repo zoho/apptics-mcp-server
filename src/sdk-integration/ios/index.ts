@@ -856,7 +856,7 @@ export async function completeIOSIntegration(params: {
 
     if (packageManager === 'cocoapods') {
       if (verbose) console.error('Step 2: Creating Podfile...');
-      await createOrUpdatePodfile({
+      const podfileResult = await createOrUpdatePodfile({
         projectPath,
         targetNames: targets,
         language,
@@ -866,7 +866,10 @@ export async function completeIOSIntegration(params: {
         ...(additionalCocoaPods && additionalCocoaPods.length > 0 ? { additionalPodNames: additionalCocoaPods } : {})
       });
       integrationReport.packageManagerSetup = true;
-      stepsCompleted.push('Podfile created');
+      stepsCompleted.push(podfileResult.message);
+      for (const warning of podfileResult.warnings) {
+        stepsCompleted.push(`Warning: ${warning}`);
+      }
     } else {
       if (verbose) console.error('Step 2: Adding SPM package...');
       await addSPMPackage({
