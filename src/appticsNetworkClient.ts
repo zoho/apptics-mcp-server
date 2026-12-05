@@ -8,17 +8,9 @@ export type AppticsNetworkClientOptions = {
 };
 
 type AppticsTokenResponse = {
-  access_token?: string;
+  access_token: string;
   refresh_token?: string;
-  /** Lifetime in seconds (Zoho issues 3600). */
-  expires_in?: number;
-  error?: string;
-  error_description?: string;
 };
-
-/** Refresh this long before Zoho's stated expiry so a request never goes out with a just-expired token. */
-const TOKEN_EXPIRY_MARGIN_MS = 60_000;
-const DEFAULT_TOKEN_LIFETIME_S = 3600;
 
 export class AppticsNetworkClient {
   private readonly clientId: string;
@@ -27,10 +19,6 @@ export class AppticsNetworkClient {
   private readonly appticsUri: string;
   private readonly accountsUri: string;
   private accessToken: string | null;
-  /** Epoch ms after which `accessToken` must be refreshed. */
-  private accessTokenExpiresAt = 0;
-  /** In-flight refresh shared by concurrent callers, so one expiry costs one token request (Zoho throttles refreshes). */
-  private refreshInFlight: Promise<void> | null = null;
 
   constructor({
     clientId,
@@ -336,8 +324,7 @@ export class AppticsNetworkClient {
     });
 
     if (!response.ok) {
-      const err = await response.text();
-      throw new Error(`Failed while fetching portals and projects. ${response.status} \n ${err}`);
+      throw new Error("Failed while fetching portals and projects");
     }
 
     const data = await response.json() as { result?: unknown };
@@ -345,16 +332,11 @@ export class AppticsNetworkClient {
   }
 
   private async getAccessToken(): Promise<string> {
-    if (this.accessToken && Date.now() < this.accessTokenExpiresAt) {
+    if (this.accessToken) {
       return this.accessToken;
     }
 
-    if (!this.refreshInFlight) {
-      this.refreshInFlight = this.refreshAccessToken().finally(() => {
-        this.refreshInFlight = null;
-      });
-    }
-    await this.refreshInFlight;
+    await this.refreshAccessToken();
 
     if (!this.accessToken) {
       throw new Error("Failed to obtain access token");
@@ -377,18 +359,12 @@ export class AppticsNetworkClient {
     });
 
     if (!response.ok) {
-      const err = await response.text();
+      const err = response.text();
       throw new Error(`Failed to obtain access token. ${response.status} \n ${err}`)
     }
 
     const data = await response.json() as AppticsTokenResponse;
-    if (!data.access_token) {
-      // Zoho can answer 200 with an error body (e.g. throttling or a revoked refresh token).
-      throw new Error(`Failed to obtain access token: ${data.error ?? "no access_token in response"}${data.error_description ? ` (${data.error_description})` : ""}`);
-    }
     this.accessToken = data.access_token;
-    const lifetimeMs = (Number(data.expires_in) || DEFAULT_TOKEN_LIFETIME_S) * 1000;
-    this.accessTokenExpiresAt = Date.now() + Math.max(0, lifetimeMs - TOKEN_EXPIRY_MARGIN_MS);
 
     if (data.refresh_token) {
       this.refreshToken = data.refresh_token;
