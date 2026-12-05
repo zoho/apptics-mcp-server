@@ -12,14 +12,16 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { fileExists } from './utils';
 import { resolveContainedPath } from '../pathContainment';
-import { getMinDeploymentTarget, normalizeTargets } from './pbxprojUtils';
+import { assertSafeBuildPhaseArgs, assertValidPodNames, rubyStringLiteral } from '../injectionGuards';
+import { APPTICS_POST_INSTALL_HOOK_LINES } from './podfilePostInstall';
+import { getMinDeploymentTarget, isVersionAtLeast, normalizeTargets } from './pbxprojUtils';
 import { getBuildSettings } from './xcodeProjectParser';
 import type { ApplePlatform } from './xcodeProjectParser';
 
 /** AppticsNotificationServiceExtension pod requires platform :ios, '15.0' minimum. */
 const NSE_MIN_IOS = '15.0';
 import { isFileSystemSyncedProject } from './xcodeProjectParser';
-import { readPodfileJSON } from '../../dependency-switcher/ios/podfileEditor';
+import { editExistingPodfile, type PodfileEditPlan } from './podfileTextEditor';
 import { getOptionalModules, SKIP_OPTIONAL_PODS_COCOAPODS } from './appticsOptionalModules';
 
 const execAsync = promisify(exec);
@@ -54,6 +56,15 @@ export async function createOrUpdatePodfile(params: {
     additionalPodNames = []
   } = params;
 
+  // Injection guards (CWE-94 / CWE-78): refuse hostile values before touching the project.
+  assertValidPodNames(additionalPodNames, 'additionalCocoaPods');
+  assertSafeBuildPhaseArgs({
+    'config.uploadSymbolsConfigurations': uploadSymbolsConfigurations,
+    'config.configFilePath': configFilePath,
+    'config.appGroupIdentifier': appGroupIdentifier,
+    'config.uploadFrameworks': uploadFrameworks
+  });
+
   const targets = await normalizeTargets(projectPath, targetName, targetNames);
 
   if (targets.length === 0) {
@@ -87,19 +98,15 @@ export async function createOrUpdatePodfile(params: {
     }
   }
 
-  const podfileJson = (await fileExists(podfilePath))
-    ? await readPodfileJSON(podfilePath, projectPath).catch(() => createBasePodfileJSON())
-    : createBasePodfileJSON();
-
   const buildSettings = await getBuildSettings(projectPath);
   const platform = buildSettings.platform;
   const deploymentVersion = buildSettings.deploymentTarget ?? getMinDeploymentTarget(platform);
+  const podPlatformVersions = await resolvePodPlatformVersions(projectPath, [...mainTargetsSet], [...nseTargetsSet], platform);
 
-  ensureTargets(podfileJson, mainTargetsSet, sdkPod, scriptCmd, platform);
-  // NSE is iOS-only; for macOS projects, nseTargetsSet is typically empty
-  ensureTargetDefinitionsExist(podfileJson, nseTargetsSet, 'ios', NSE_MIN_IOS);
-
+  // Pods beyond the core SDK pod: extra pods, optional modules, and the NSE pod (main targets get it too).
   const allMainPodNames: string[] = [...(additionalPodNames ?? [])];
+  const nsePodName = 'AppticsNotificationServiceExtension';
+  let wantsNse = false;
   if (optionalModuleIds && optionalModuleIds.length > 0) {
     const skipSet = new Set(SKIP_OPTIONAL_PODS_COCOAPODS);
     const mainModuleIds = optionalModuleIds.filter((id) => id !== 'notificationServiceExtension' && !skipSet.has(id));
@@ -107,36 +114,75 @@ export async function createOrUpdatePodfile(params: {
       .map((m) => (language === 'swift' ? m.cocoapods.swift : m.cocoapods.objc))
       .filter((name): name is string => Boolean(name?.trim()));
     allMainPodNames.push(...optionalPodNames);
-
-    const nsePodName = language === 'swift' ? 'AppticsNotificationServiceExtension' : 'AppticsNotificationServiceExtension';
-    const wantsNse = optionalModuleIds.includes('notificationServiceExtension') && !skipSet.has('notificationServiceExtension');
+    wantsNse = optionalModuleIds.includes('notificationServiceExtension') && !skipSet.has('notificationServiceExtension');
     if (wantsNse) {
       allMainPodNames.push(nsePodName);
     }
-
-    (podfileJson.target_definitions ?? [])
-      .filter((d) => d.name !== 'Pods' && targetsSet.has(d.name))
-      .forEach((def) => {
-        if (mainTargetsSet.has(def.name)) {
-          allMainPodNames.forEach((podName) => ensureDependency(def, podName));
-        }
-        if (nseTargetsSet.has(def.name) && wantsNse) {
-          ensureDependency(def, nsePodName);
-        }
-      });
-  } else if (allMainPodNames.length > 0) {
-    (podfileJson.target_definitions ?? [])
-      .filter((d) => d.name !== 'Pods' && mainTargetsSet.has(d.name))
-      .forEach((def) => allMainPodNames.forEach((podName) => ensureDependency(def, podName)));
   }
 
-  await writePodfileJSON(podfilePath, projectPath, podfileJson, platform, deploymentVersion);
-
+  if (await fileExists(podfilePath)) {
+    // The Podfile is the user's Ruby: edit it in place (insert-only) so pins, hooks and sources survive.
+    const minimum = getMinDeploymentTarget(platform);
+    const nseVersion = (name: string) => atLeast(podPlatformVersions.get(name) ?? NSE_MIN_IOS, NSE_MIN_IOS);
+    const firstMain = [...mainTargetsSet][0];
+    const plan: PodfileEditPlan = {
+      platform: platform === 'macos' ? 'osx' : 'ios',
+      globalPlatformVersion: (firstMain && podPlatformVersions.get(firstMain)) || atLeast(deploymentVersion, minimum),
+      targets: [
+        ...[...mainTargetsSet].map((name) => ({
+          name,
+          pods: [sdkPod, ...allMainPodNames],
+          scriptPhase: { name: 'Apptics pre build', script: scriptCmd }
+        })),
+        ...(wantsNse
+          ? [...nseTargetsSet].map((name) => ({
+              name,
+              pods: [nsePodName],
+              minimumBlockPlatformVersion: nseVersion(name)
+            }))
+          : [])
+      ]
+    };
+    const original = await fs.readFile(podfilePath, 'utf-8');
+    const edit = editExistingPodfile(original, plan);
+    if (edit.content !== original) {
+      await fs.writeFile(podfilePath, edit.content, 'utf-8');
+    }
     return {
       success: true,
       podfilePath,
-      message: 'Podfile created successfully'
+      message: edit.changes.length > 0
+        ? `Existing Podfile updated in place (existing content kept): ${edit.changes.join('; ')}`
+        : 'Existing Podfile already declares Apptics (no changes)',
+      changes: edit.changes,
+      warnings: edit.warnings
     };
+  }
+
+  const podfileJson = createBasePodfileJSON();
+  ensureTargets(podfileJson, mainTargetsSet, sdkPod, scriptCmd, platform, podPlatformVersions);
+  // NSE is iOS-only; for macOS projects, nseTargetsSet is typically empty
+  ensureTargetDefinitionsExist(podfileJson, nseTargetsSet, 'ios', podPlatformVersions, NSE_MIN_IOS);
+  (podfileJson.target_definitions ?? [])
+    .filter((d) => d.name !== 'Pods' && targetsSet.has(d.name))
+    .forEach((def) => {
+      if (mainTargetsSet.has(def.name)) {
+        allMainPodNames.forEach((podName) => ensureDependency(def, podName));
+      }
+      if (nseTargetsSet.has(def.name) && wantsNse) {
+        ensureDependency(def, nsePodName);
+      }
+    });
+
+  await writePodfileJSON(podfilePath, projectPath, podfileJson, platform, deploymentVersion);
+
+  return {
+    success: true,
+    podfilePath,
+    message: 'Podfile created',
+    changes: [] as string[],
+    warnings: [] as string[]
+  };
 }
 
 export async function runPodInstall(params: {
@@ -199,36 +245,40 @@ interface PodfileJSON {
   [key: string]: unknown;
 }
 
-function renderPodfile(podfile: PodfileJSON, platform: ApplePlatform, deploymentVersion: string): string {
+/**
+ * Render a Podfile from its JSON form. The Podfile is Ruby source that CocoaPods evaluates,
+ * so every embedded value goes through `rubyStringLiteral` (see injectionGuards.ts).
+ * @internal Exported for scripts/test-podfile-injection.mjs.
+ */
+export function renderPodfile(podfile: PodfileJSON, platform: ApplePlatform, deploymentVersion: string): string {
   const podPlatform = platform === 'macos' ? ':osx' : ':ios';
   const lines: string[] = [];
   lines.push(`source 'https://github.com/CocoaPods/Specs.git'`);
   lines.push('');
-  lines.push(`platform ${podPlatform}, '${deploymentVersion}'`);
+  lines.push(`platform ${podPlatform}, ${rubyStringLiteral(deploymentVersion)}`);
   lines.push('');
 
   const renderTarget = (def: PodTargetDefinition, indent: string) => {
-    lines.push(`${indent}target '${def.name}' do`);
+    lines.push(`${indent}target ${rubyStringLiteral(def.name)} do`);
     const inner = `${indent}  `;
     if (def.uses_frameworks) {
       lines.push(`${inner}use_frameworks!`);
     }
     const defPlatform = platform === 'macos' ? def.platform?.osx : def.platform?.ios;
     if (defPlatform) {
-      lines.push(`${inner}platform ${podPlatform}, '${defPlatform}'`);
+      lines.push(`${inner}platform ${podPlatform}, ${rubyStringLiteral(defPlatform)}`);
     }
     for (const dep of def.dependencies ?? []) {
       const name = dependencyName(dep);
       if (name) {
-        lines.push(`${inner}pod '${name}'`);
+        lines.push(`${inner}pod ${rubyStringLiteral(name)}`);
       }
     }
     for (const phase of def.script_phases ?? []) {
-      const name = phase.name ?? '';
-      const script = phase.script ?? '';
-      const escapedScript = String(script).split("'").join("\\'");
+      const name = String(phase.name ?? '');
+      const script = String(phase.script ?? '');
       lines.push(
-        `${inner}script_phase :name => '${name}', :script => '${escapedScript}', :execution_position => :before_compile`
+        `${inner}script_phase :name => ${rubyStringLiteral(name)}, :script => ${rubyStringLiteral(script)}, :execution_position => :before_compile`
       );
     }
     for (const child of def.children ?? []) {
@@ -242,6 +292,7 @@ function renderPodfile(podfile: PodfileJSON, platform: ApplePlatform, deployment
     renderTarget(def, '');
     lines.push('');
   }
+  lines.push(...APPTICS_POST_INSTALL_HOOK_LINES);
 
   return lines.join('\n').trim() + '\n';
 }
@@ -252,33 +303,78 @@ function createBasePodfileJSON(): PodfileJSON {
   };
 }
 
+/**
+ * Podfile platform version per target, from the project's deployment targets (never below the
+ * Apptics minimum) instead of a fixed floor newer Xcode rejects (iOS 13.0 vs Xcode 27.2's 15.0).
+ *
+ * All main targets share ONE version, the lowest of their deployment targets: CocoaPods builds a
+ * shared pod once per distinct platform version (AppticsAnalytics-iOS17.0, -iOS26.0, ...), and those
+ * copies all write the same XCFramework, failing the build with "Multiple commands produce".
+ * NSE targets keep their own version (raised to the NSE minimum by the caller).
+ */
+async function resolvePodPlatformVersions(
+  projectPath: string,
+  mainTargets: string[],
+  nseTargets: string[],
+  platform: ApplePlatform
+): Promise<Map<string, string>> {
+  const minimum = getMinDeploymentTarget(platform);
+  const own = async (targetName: string) => {
+    const settings = await getBuildSettings(projectPath, targetName).catch(() => undefined);
+    const deploymentTarget = platform === 'macos' ? settings?.macosDeploymentTarget : settings?.iosDeploymentTarget;
+    return atLeast(deploymentTarget ?? minimum, minimum);
+  };
+  const versions = new Map<string, string>();
+  const mainVersions = await Promise.all(mainTargets.map(own));
+  const shared = mainVersions.reduce((low, v) => (isVersionAtLeast(v, low) ? low : v), mainVersions[0] ?? minimum);
+  mainTargets.forEach((name) => versions.set(name, shared));
+  for (const name of nseTargets) {
+    versions.set(name, await own(name));
+  }
+  return versions;
+}
+
+function atLeast(version: string, minimum: string): string {
+  return isVersionAtLeast(version, minimum) ? version : minimum;
+}
+
 function ensureTargets(
   podfile: PodfileJSON,
   targets: Set<string>,
   podName: string,
   script: string,
-  platform: ApplePlatform
+  platform: ApplePlatform,
+  platformVersions: Map<string, string>
 ): void {
   flattenTargetDefinitions(podfile);
   const defs = podfile.target_definitions!;
   targets.forEach((targetName) => {
-    const def = ensureTargetDefinition(defs, targetName, platform);
+    const version = platformVersions.get(targetName) ?? getMinDeploymentTarget(platform);
+    const def = ensureTargetDefinition(defs, targetName, platform, version);
     ensureDependency(def, podName);
     ensureScriptPhase(def, script);
   });
 }
 
-/** Ensures target definitions exist for NSE (or other) targets without adding core pod or script. Uses platformOverride (e.g. 15.0 for NSE) when provided. NSE is iOS-only. */
+/**
+ * Ensures target definitions exist for NSE (or other) targets without adding core pod or script.
+ * Their platform is the target's deployment target raised to `minimumVersion` (e.g. 15.0 for NSE),
+ * applied to existing definitions too. NSE is iOS-only.
+ */
 function ensureTargetDefinitionsExist(
   podfile: PodfileJSON,
   targets: Set<string>,
   platform: ApplePlatform,
-  platformOverride?: string
+  platformVersions: Map<string, string>,
+  minimumVersion: string
 ): void {
   if (targets.size === 0) return;
   flattenTargetDefinitions(podfile);
   const defs = podfile.target_definitions!;
-  targets.forEach((targetName) => ensureTargetDefinition(defs, targetName, platform, platformOverride));
+  targets.forEach((targetName) => {
+    const version = atLeast(platformVersions.get(targetName) ?? minimumVersion, minimumVersion);
+    ensureTargetDefinition(defs, targetName, platform, version, true);
+  });
 }
 
 function flattenTargetDefinitions(podfile: PodfileJSON): void {
@@ -297,10 +393,9 @@ function ensureTargetDefinition(
   defs: PodTargetDefinition[],
   targetName: string,
   platform: ApplePlatform,
-  platformOverride?: string
+  version: string,
+  overrideExisting = false
 ): PodTargetDefinition {
-  const minTarget = getMinDeploymentTarget(platform);
-  const version = platformOverride ?? minTarget;
   const platformKey = platform === 'macos' ? 'osx' : 'ios';
   let def = defs.find((d) => d.name === targetName);
   if (!def) {
@@ -312,8 +407,8 @@ function ensureTargetDefinition(
       script_phases: []
     };
     defs.push(def);
-  } else if (platformOverride) {
-    def.platform = { ...def.platform, [platformKey]: platformOverride };
+  } else if (overrideExisting) {
+    def.platform = { ...def.platform, [platformKey]: version };
   }
   return def;
 }

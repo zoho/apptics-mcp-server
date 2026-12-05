@@ -2,11 +2,51 @@
  * SPM editor for adding/removing Apptics SPM package references.
  */
 
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import { genId, openProject, getNativeTargets } from '../../sdk-integration/ios/utils';
 import type { IOSLanguage } from './types';
 
+const execFileAsync = promisify(execFile);
+
 const APPTICS_SPM_REPO_URL = 'https://github.com/zoho/Apptics-SP';
 const APPTICS_PACKAGE_NAME = 'Apptics';
+/** Used only when the release tags cannot be listed (e.g. offline); resolution still picks the newest 3.x. */
+const APPTICS_SPM_FALLBACK_MINIMUM_VERSION = '3.0.0';
+
+/**
+ * Minimum version for a new Apptics-SP package reference: the newest release tag, so resolution
+ * picks the latest SDK. This mirrors Xcode's own default when adding a package
+ * ("Up to Next Major Version" from the latest release), and lets a new major be picked up as soon
+ * as it is tagged instead of being capped at 3.x.
+ */
+export async function getAppticsSPMMinimumVersion(): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync('git', ['ls-remote', '--tags', '--refs', APPTICS_SPM_REPO_URL], {
+      timeout: 30000
+    });
+    const versions = stdout
+      .split('\n')
+      .map((line) => line.split('refs/tags/')[1]?.trim().replace(/^v/, ''))
+      .filter((tag): tag is string => !!tag && /^\d+\.\d+\.\d+$/.test(tag));
+    if (versions.length === 0) {
+      return APPTICS_SPM_FALLBACK_MINIMUM_VERSION;
+    }
+    return versions.sort(compareVersions)[versions.length - 1]!;
+  } catch {
+    return APPTICS_SPM_FALLBACK_MINIMUM_VERSION;
+  }
+}
+
+function compareVersions(a: string, b: string): number {
+  const pa = a.split('.').map(Number);
+  const pb = b.split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
 
 export async function removeAppticsSPMFromProject(
   pbxprojPath: string,
@@ -45,7 +85,8 @@ export async function addAppticsSPMToProject(
     return;
   }
 
-  const packageRefId = ensurePackageReference(objects, APPTICS_SPM_REPO_URL);
+  const minimumVersion = await getAppticsSPMMinimumVersion();
+  const packageRefId = ensurePackageReference(objects, APPTICS_SPM_REPO_URL, minimumVersion);
   ensureProjectHasPackageRef(objects, packageRefId, APPTICS_PACKAGE_NAME);
 
   const targets = getNativeTargets(parsed.project);
@@ -150,7 +191,7 @@ function removeAppticsScripts(objects: any): void {
   });
 }
 
-function ensurePackageReference(objects: any, repoUrl: string): string {
+function ensurePackageReference(objects: any, repoUrl: string, minimumVersion: string): string {
   const section = objects.XCRemoteSwiftPackageReference ?? {};
   let existingId: string | undefined;
   Object.entries(section).forEach(([key, value]) => {
@@ -172,7 +213,7 @@ function ensurePackageReference(objects: any, repoUrl: string): string {
     repositoryURL: repoUrl,
     requirement: {
       kind: 'upToNextMajorVersion',
-      minimumVersion: '3.0.0'
+      minimumVersion
     }
   };
 
