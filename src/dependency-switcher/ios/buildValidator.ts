@@ -6,38 +6,46 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
-import { findPbxprojFile, fileExists } from '../../sdk-integration/ios/utils';
+import { toolEnvironment } from '../../sdk-integration/toolEnvironment';
+import { findPbxprojFile, fileExists, MAX_PBXPROJ_BYTES } from '../../sdk-integration/ios/utils';
+import { assertBuildToolPathsContained, copyContainedFile, resolveContainedPath } from '../../sdk-integration/pathContainment';
+import { shellQuote } from '../../sdk-integration/injectionGuards';
 import type { BackupPaths, BuildValidationResult } from './types';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 
 /**
- * Create backups of Podfile and project.pbxproj
+ * Create backups of Podfile and project.pbxproj.
+ * Both files and their backups must resolve inside the project (CWE-59): a Podfile or project
+ * file that is a symlink escaping the project is refused, never copied in.
  */
 export async function createBackups(projectPath: string): Promise<BackupPaths> {
   const resolvedPath = path.resolve(projectPath);
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, -5);
   const backups: BackupPaths = {};
-  
+
   // Backup Podfile
-  const podfilePath = path.join(resolvedPath, 'Podfile');
+  const podfilePath = await resolveContainedPath(resolvedPath, 'Podfile');
   if (await fileExists(podfilePath)) {
-    const backupPath = `${podfilePath}.backup.${timestamp}`;
-    await fs.copyFile(podfilePath, backupPath);
-    backups.podfile = backupPath;
+    backups.podfile = await copyContainedFile(resolvedPath, podfilePath, `${podfilePath}.backup.${timestamp}`);
   }
-  
-  // Backup project.pbxproj
+
+  // Backup project.pbxproj (findPbxprojFile already refuses one that escapes the project)
+  let pbxprojPath: string | undefined;
   try {
-    const pbxprojPath = await findPbxprojFile(resolvedPath);
-    const backupPath = `${pbxprojPath}.backup.${timestamp}`;
-    await fs.copyFile(pbxprojPath, backupPath);
-    backups.pbxproj = backupPath;
-  } catch (error) {
-    // pbxproj not found - that's okay, just skip backup
+    pbxprojPath = await findPbxprojFile(resolvedPath);
+  } catch (error: any) {
+    // No project file at all - that's okay, just skip that backup. Anything else (a containment
+    // refusal) must stop the switch.
+    if (!String(error?.message ?? '').startsWith('No .xcodeproj found')) {
+      throw error;
+    }
   }
-  
+  if (pbxprojPath) {
+    backups.pbxproj = await copyContainedFile(resolvedPath, pbxprojPath, `${pbxprojPath}.backup.${timestamp}`, MAX_PBXPROJ_BYTES);
+  }
+
   return backups;
 }
 
@@ -75,7 +83,7 @@ export async function validateBuildAfterSwitch(
       if (workspace) {
         buildFile = path.join(resolvedPath, workspace);
         buildArgs = ['-workspace', workspace, '-list'];
-        buildCommand = `xcodebuild -workspace "${workspace}" -list`;
+        buildCommand = `xcodebuild -workspace ${shellQuote(workspace)} -list`;
       } else {
         warnings.push('No .xcworkspace found - CocoaPods may not be properly installed. Run "pod install".');
         // Fall back to .xcodeproj
@@ -83,7 +91,7 @@ export async function validateBuildAfterSwitch(
         if (xcodeproj) {
           buildFile = path.join(resolvedPath, xcodeproj);
           buildArgs = ['-project', xcodeproj, '-list'];
-          buildCommand = `xcodebuild -project "${xcodeproj}" -list`;
+          buildCommand = `xcodebuild -project ${shellQuote(xcodeproj)} -list`;
         } else {
           errors.push('No .xcodeproj or .xcworkspace found');
           return { valid: false, errors, warnings: warnings.length > 0 ? warnings : undefined, buildCommand };
@@ -96,17 +104,20 @@ export async function validateBuildAfterSwitch(
       if (xcodeproj) {
         buildFile = path.join(resolvedPath, xcodeproj);
         buildArgs = ['-project', xcodeproj, '-list'];
-        buildCommand = `xcodebuild -project "${xcodeproj}" -list`;
+        buildCommand = `xcodebuild -project ${shellQuote(xcodeproj)} -list`;
       } else {
         errors.push('No .xcodeproj found');
         return { valid: false, errors, warnings: warnings.length > 0 ? warnings : undefined, buildCommand };
       }
     }
 
-    // Run xcodebuild -list to verify project structure
+    // Run xcodebuild -list to verify project structure. xcodebuild may also resolve packages and
+    // write Package.resolved inside the project, following symlinks (CWE-59).
+    await assertBuildToolPathsContained(resolvedPath);
     try {
       const { stdout, stderr } = await execFileAsync('xcodebuild', buildArgs, {
         cwd: resolvedPath,
+        env: toolEnvironment(),
         timeout: 30000
       }) as { stdout: string; stderr: string };
 
@@ -120,6 +131,7 @@ export async function validateBuildAfterSwitch(
           const xcodeprojName = path.basename(buildFile);
           await execFileAsync('xcodebuild', ['-project', xcodeprojName, '-resolvePackageDependencies'], {
             cwd: resolvedPath,
+            env: toolEnvironment(),
             timeout: 60000
           });
         } catch (resolveError: any) {
@@ -152,11 +164,11 @@ export function generateRollbackInstructions(backups: BackupPaths): string {
   instructions.push('To rollback the dependency switch:');
   
   if (backups.podfile) {
-    instructions.push(`1. Restore Podfile: cp "${backups.podfile}" "${backups.podfile.replace(/\.backup\.[^/]+$/, '')}"`);
+    instructions.push(`1. Restore Podfile: cp ${shellQuote(backups.podfile)} ${shellQuote(backups.podfile.replace(/\.backup\.[^/]+$/, ''))}`);
   }
   
   if (backups.pbxproj) {
-    instructions.push(`2. Restore project.pbxproj: cp "${backups.pbxproj}" "${backups.pbxproj.replace(/\.backup\.[^/]+$/, '')}"`);
+    instructions.push(`2. Restore project.pbxproj: cp ${shellQuote(backups.pbxproj)} ${shellQuote(backups.pbxproj.replace(/\.backup\.[^/]+$/, ''))}`);
   }
   
   if (backups.podfile) {

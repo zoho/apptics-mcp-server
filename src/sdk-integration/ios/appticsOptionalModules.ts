@@ -427,3 +427,24 @@ export function getCocoaPodsPodNamesFromSPMProductNames(
   }
   return pods;
 }
+
+/**
+ * Every CocoaPods pod Apptics publishes (core SDK pods plus each optional module's pods), lower-cased.
+ * Podfile edits identify an Apptics pod by exact name, never by an "Apptics" prefix: a developer's
+ * own pod such as `AppticsBridgeKit` or `MyAppticsWrapper` is not ours to add, map or remove.
+ */
+const APPTICS_COCOAPODS_POD_NAMES: ReadonlySet<string> = new Set(
+  [
+    MAIN_PODS_SWIFT,
+    MAIN_PODS_OBJC,
+    ...OPTIONAL_MODULES.flatMap((m) => [m.cocoapods.swift, m.cocoapods.objc])
+  ]
+    .filter((name) => name.trim().length > 0)
+    .map((name) => name.toLowerCase())
+);
+
+/** True when `podName` (optionally with a subspec, e.g. `Apptics-SDK/Scripts`) is an Apptics pod. */
+export function isAppticsPodName(podName: string): boolean {
+  const base = podName.split('/')[0]?.trim().toLowerCase() ?? '';
+  return APPTICS_COCOAPODS_POD_NAMES.has(base);
+}

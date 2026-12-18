@@ -12,9 +12,12 @@
  *    spliced into a double-quoted shell argument can run commands through `$(...)`,
  *    backticks, or by closing the quote (CWE-78).
  *
+ *  - Swift source and project.pbxproj, which receive the SPM product name as
+ *    `import <name>` and as an unescaped pbxproj value (CWE-94).
+ *
  * Every Ruby string literal in a generated Podfile goes through `rubyStringLiteral`.
- * Pod names and build-phase arguments are additionally validated at the tool boundary
- * so a hostile value is refused before any project file is touched.
+ * Pod names, SPM product names and build-phase arguments are additionally validated at the
+ * tool boundary so a hostile value is refused before any project file is touched.
  */
 
 /**
@@ -49,11 +52,39 @@ export function assertValidPodNames(names: readonly string[] | undefined, field:
   }
 }
 
+/**
+ * Swift package product name. The tools also use it as the Swift module name (`import <name>`)
+ * and write it into project.pbxproj, whose writer (the `xcode` npm package) does not quote or
+ * escape it, so it must be a plain Swift identifier. Every Apptics-SP product is one
+ * (e.g. `AppticsAnalytics`, `AppticsAnalyticscoreWithKSCrash`).
+ */
+export const SPM_PRODUCT_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+export const SPM_PRODUCT_NAME_RULE =
+  'SPM product names must be Swift identifiers: letters, digits and "_", not starting with a digit';
+
+export function isValidSpmProductName(name: string): boolean {
+  return typeof name === 'string' && SPM_PRODUCT_NAME_PATTERN.test(name);
+}
+
+/** Throws unless every entry is a well-formed Swift package product name. */
+export function assertValidSpmProductNames(names: readonly (string | undefined)[], field: string): void {
+  const invalid = names.filter((name): name is string => name !== undefined && !isValidSpmProductName(name));
+  if (invalid.length > 0) {
+    throw new Error(
+      `Invalid ${field}: ${invalid.map((name) => JSON.stringify(name)).join(', ')}. ${SPM_PRODUCT_NAME_RULE}.`
+    );
+  }
+}
+
 /** Shell variable references a build phase may legitimately use, e.g. `${SRCROOT}` or `$PROJECT_DIR`. */
 const SHELL_VARIABLE_REFERENCE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*/g;
 
-/** Characters with meaning inside a double-quoted sh argument, plus control characters. */
-const SHELL_DOUBLE_QUOTE_UNSAFE = /[$`"\\\u0000-\u001f\u007f]/;
+/**
+ * Characters with meaning inside a double-quoted sh argument, plus control characters, plus the
+ * single quote: Apptics' own run script re-embeds these values in single-quoted PlistBuddy commands.
+ */
+const SHELL_DOUBLE_QUOTE_UNSAFE = /[$`"'\\\u0000-\u001f\u007f]/;
 
 export const BUILD_PHASE_ARG_RULE =
   'It is embedded in the Xcode "Apptics pre build" shell script, so it must not contain quotes, backslashes, ' +
@@ -72,4 +103,14 @@ export function assertSafeBuildPhaseArgs(args: Record<string, string | undefined
   if (invalid.length > 0) {
     throw new Error(`Invalid ${invalid.join(', ')}. ${BUILD_PHASE_ARG_RULE}.`);
   }
+}
+
+/**
+ * A value as one POSIX shell word, single-quoted (`'` becomes `'\''`). For shell command TEXT this
+ * server hands back to the agent or user (rollback / build instructions): project and backup paths
+ * come from the project's own folder names, and a name like `App$(cmd).xcodeproj` must stay inert
+ * when that text is pasted into a shell (CWE-78).
+ */
+export function shellQuote(value: string): string {
+  return `'${value.split("'").join(`'\\''`)}'`;
 }

@@ -1,10 +1,14 @@
 import { exec } from 'child_process';
 import { promisify } from 'util';
+import { toolEnvironment } from '../toolEnvironment';
 import * as path from 'path';
 import { findPbxprojFile } from './utils';
+import { assertBuildToolPathsContained } from '../pathContainment';
+import { assertValidSpmProductNames } from '../injectionGuards';
 import { assertTargetHasProductDependency, normalizeTargets } from './pbxprojUtils';
 import { isFileSystemSyncedProject } from './xcodeProjectParser';
 import { buildSPMScriptCommand, addBuildScriptPhaseWithRuby } from './buildScriptPhase';
+import { RUBY_IS_APPTICS_PACKAGE_URL } from './appticsPackageUrl';
 import { addAppticsSPMToProject, getAppticsSPMMinimumVersion } from '../../dependency-switcher/ios/spmEditor';
 import { getSPMProductNamesForTarget } from './appticsOptionalModules';
 
@@ -19,10 +23,12 @@ async function addSPMPackageWithRuby(
   minimumVersion: string
 ): Promise<void> {
   if (productNames.length === 0) return;
+  assertValidSpmProductNames(productNames, 'SPM product name');
   const pbxprojPath = await findPbxprojFile(projectPath);
   const xcodeprojPath = path.dirname(pbxprojPath);
   const script = `
     require 'xcodeproj'
+    ${RUBY_IS_APPTICS_PACKAGE_URL}
     proj_path = ARGV.shift
     target_name = ARGV.shift
     minimum_version = ARGV.shift
@@ -33,7 +39,9 @@ async function addSPMPackageWithRuby(
     raise "Target #{target_name} not found" unless target
     
     repo_url = 'https://github.com/zoho/Apptics-SP'
-    pkg_ref = project.root_object.package_references.find { |ref| ref.repositoryURL == repo_url }
+    # Local packages (XCLocalSwiftPackageReference) have no repositoryURL. An existing reference
+    # in another spelling (.git, trailing slash, case) is the same package.
+    pkg_ref = project.root_object.package_references.find { |ref| ref.respond_to?(:repositoryURL) && apptics_package_url?(ref.repositoryURL) }
     unless pkg_ref
       pkg_ref = project.new(Xcodeproj::Project::Object::XCRemoteSwiftPackageReference)
       pkg_ref.repositoryURL = repo_url
@@ -55,6 +63,7 @@ async function addSPMPackageWithRuby(
   `;
   await execFileAsync('ruby', ['-e', script, xcodeprojPath, targetName, minimumVersion, ...productNames], {
     cwd: projectPath,
+    env: toolEnvironment(),
     maxBuffer: 5 * 1024 * 1024
   });
 }
@@ -89,6 +98,7 @@ export async function addSPMPackage(params: {
     uploadFrameworks
   } = params;
 
+  assertValidSpmProductNames([spmProductName], 'spmProductName');
   const targets = await normalizeTargets(projectPath, targetName, targetNames as string | string[]);
 
   if (targets.length === 0) {
@@ -142,12 +152,14 @@ export async function addSPMPackage(params: {
     const xcodeprojPath = pbxprojPath.replace(/\/project\.pbxproj$/, '');
     const xcodeprojName = path.basename(xcodeprojPath);
     const workspacePath = path.dirname(xcodeprojPath);
+    // xcodebuild writes Package.resolved inside the project itself, following symlinks (CWE-59).
+    await assertBuildToolPathsContained(workspacePath);
     // execFile with an argument array (no shell): the project name is passed as a discrete
     // arg and cwd handles the directory, so shell metacharacters cannot be injected (CWE-78).
     const { stderr } = await execFileAsync(
       'xcodebuild',
       ['-project', xcodeprojName, '-resolvePackageDependencies'],
-      { cwd: workspacePath, timeout: 180000 }
+      { cwd: workspacePath, env: toolEnvironment(), timeout: 180000 }
     ) as { stdout: string; stderr: string };
     if (!stderr || (!stderr.includes('error') && !stderr.includes('Error'))) {
       resolutionSucceeded = true;

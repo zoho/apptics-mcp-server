@@ -3,12 +3,13 @@
  */
 
 import * as fs from 'fs/promises';
+import { isAppticsPodName } from '../../sdk-integration/ios/appticsOptionalModules';
 import * as path from 'path';
 import { findPbxprojFile, fileExists, openProject } from '../../sdk-integration/ios/utils';
 import { readPodfileJSON } from './podfileEditor';
 import type { DependencyState, DetectionResult } from './types';
+import { isAppticsPackageUrl } from '../../sdk-integration/ios/appticsPackageUrl';
 
-const APPTICS_SPM_REPO_URL = 'https://github.com/zoho/Apptics-SP';
 
 export async function detectAppticsDependency(projectPath: string): Promise<DetectionResult> {
   const resolvedPath = path.resolve(projectPath);
@@ -52,7 +53,7 @@ async function detectPods(podfilePath: string, cwd: string): Promise<{ hasCocoaP
   try {
     const podfileJson = await readPodfileJSON(podfilePath, cwd);
     const names = collectPodDependencies(podfileJson.target_definitions);
-    const match = names.find((name) => name.toLowerCase().startsWith('apptics'));
+    const match = names.find((name) => isAppticsPodName(name));
     if (match) {
       return { hasCocoaPods: true, appticsPodName: match };
     }
@@ -101,8 +102,7 @@ async function detectSPM(pbxprojPath: string): Promise<{ hasSPM: boolean; spmPac
     for (const [key, value] of Object.entries(packageSection)) {
       if (key.endsWith('_comment')) continue;
       const entry: any = value;
-      const repo = normalize(entry.repositoryURL);
-      if (repo === APPTICS_SPM_REPO_URL) {
+      if (isAppticsPackageUrl(entry.repositoryURL)) {
         return { hasSPM: true, spmPackageRefId: key };
       }
     }

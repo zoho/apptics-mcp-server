@@ -5,11 +5,13 @@
  */
 
 import * as fs from 'fs/promises';
+import { RUBY_QUOTE_GROUP_SOURCE_TREES } from './buildScriptPhase';
 import * as path from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { toolEnvironment } from '../toolEnvironment';
 import { findPbxprojFile, fileExists } from './utils';
-import { resolveContainedPath } from '../pathContainment';
+import { resolveContainedPath, writeContainedFile } from '../pathContainment';
 
 const execFileAsync = promisify(execFile);
 
@@ -34,7 +36,7 @@ async function ensureFileOnDisk(
   const dest = await resolveContainedPath(projectPath, relDest);
   await fs.mkdir(path.dirname(dest), { recursive: true });
   if (!(await fileExists(dest)) || overwrite) {
-    await fs.writeFile(dest, content, 'utf-8');
+    await writeContainedFile(projectPath, dest, content);
   }
   return dest;
 }
@@ -65,6 +67,7 @@ export async function linkFileToXcodeProject(params: LinkerParams): Promise<stri
   const targetNames = targets && targets.length > 0 ? targets : [];
   const script = `
     require 'xcodeproj'
+    ${RUBY_QUOTE_GROUP_SOURCE_TREES}
     proj_path = ARGV.shift
     folder_rel = ARGV.shift
     file_name = ARGV.shift
@@ -124,14 +127,13 @@ export async function linkFileToXcodeProject(params: LinkerParams): Promise<stri
     # This is a workaround for a Ruby xcodeproj serialization issue
     pbxproj_path = File.join(proj_path, 'project.pbxproj')
     content = File.read(pbxproj_path)
-    if content.include?('sourceTree = <group>')
-      content = content.gsub('sourceTree = <group>', 'sourceTree = "<group>"')
-      File.write(pbxproj_path, content)
-    end
+    fixed = quote_group_source_trees(content)
+    File.write(pbxproj_path, fixed) if fixed != content
   `;
   
   await execFileAsync('ruby', ['-e', script, xcodeprojPath, folderRelativeToProject, fileName, ...targetNames], {
     cwd: resolvedProjectPath,
+    env: toolEnvironment(),
     maxBuffer: 5 * 1024 * 1024
   });
   
