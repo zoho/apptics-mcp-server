@@ -1,5 +1,6 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { toolEnvironment } from '../toolEnvironment';
 import * as path from 'path';
 import { findPbxprojFile, openProject, getNativeTargets } from './utils';
 
@@ -91,6 +92,7 @@ export async function getBuildSettings(
   try {
     const args = targetName ? [xcodeprojPath, targetName] : [xcodeprojPath, ''];
     const { stdout } = await execFileAsync('ruby', ['-e', script, ...args], {
+      env: toolEnvironment(),
       maxBuffer: 5 * 1024 * 1024
     });
 
@@ -154,6 +156,7 @@ export async function getToolVersions(): Promise<{
     
     // Fallback to xcodebuild since xcodeproj doesn't expose version directly
     const { stdout } = await execFileAsync('xcodebuild', ['-version'], {
+      env: toolEnvironment(),
       maxBuffer: 1024 * 1024
     });
     
@@ -175,6 +178,7 @@ export async function getToolVersions(): Promise<{
   // Get Swift version
   try {
     const { stdout } = await execFileAsync('swift', ['--version'], {
+      env: toolEnvironment(),
       maxBuffer: 1024 * 1024
     });
     
@@ -200,6 +204,7 @@ export async function getToolVersions(): Promise<{
   // Get CocoaPods version
   try {
     const { stdout } = await execFileAsync('pod', ['--version'], {
+      env: toolEnvironment(),
       maxBuffer: 1024 * 1024
     });
     

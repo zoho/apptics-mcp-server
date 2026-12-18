@@ -3,7 +3,7 @@ import * as path from 'path';
 import { exec } from 'child_process';
 import { promisify } from 'util';
 import { getToolVersions, getBuildSettings } from './xcodeProjectParser';
-import { resolveContainedPath } from '../pathContainment';
+import { resolveContainedPath, writeContainedFile } from '../pathContainment';
 
 const execAsync = promisify(exec);
 
@@ -188,7 +188,7 @@ export function generateSuggestions(category: IntegrationErrorCategory, error: I
       break;
 
     case IntegrationErrorCategory.UNKNOWN_ERROR:
-      suggestions.push('Check the full error details and stack trace below');
+      suggestions.push('Check the full error details below');
       suggestions.push('Try running the integration again with verbose mode enabled');
       suggestions.push('Contact support with this failure report');
       break;
@@ -254,8 +254,7 @@ export async function generateFailureReport(params: {
     category,
     message: errorObj.message,
     details: errorObj.toString(),
-    ...(buildOutput && { buildOutput }),
-    ...(errorObj.stack && { stack: errorObj.stack })
+    ...(buildOutput && { buildOutput })
   };
 
   const suggestions = generateSuggestions(category, integrationError);
@@ -279,7 +278,8 @@ export async function generateFailureReport(params: {
   const reportFileName = `apptics-integration-failure-${Date.now()}.json`;
   const reportPath = await resolveContainedPath(projectPath, reportFileName);
 
-  await fs.writeFile(reportPath, JSON.stringify(report, null, 2), 'utf-8');
+  // Owner-only: the report holds the full build output and local tool paths.
+  await writeContainedFile(projectPath, reportPath, JSON.stringify(report, null, 2), 0o600);
 
   return { reportPath, report };
 }

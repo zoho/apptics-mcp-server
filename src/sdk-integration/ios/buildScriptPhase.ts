@@ -2,10 +2,37 @@ import * as path from 'path';
 import * as fs from 'fs/promises';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { toolEnvironment } from '../toolEnvironment';
 import { findPbxprojFile, genId, openProject, getNativeTargets } from './utils';
 import { assertSafeBuildPhaseArgs } from '../injectionGuards';
 
 const execFileAsync = promisify(execFile);
+
+/**
+ * The Apptics run script inside THIS project's own SPM checkout. Xcode sets BUILD_DIR to
+ * `<DerivedData>/<Project-hash>/Build/Products` (archives: `.../Build/Intermediates.noindex/...`),
+ * so stripping `/Build/*` yields the project's DerivedData folder. This is the same lookup
+ * Firebase Crashlytics documents for its SPM run script.
+ *
+ * Never search DerivedData as a whole: it holds every project's package checkouts, so any
+ * package named `Apptics*` from another project (merely opened once in Xcode) would run in
+ * this project's build, unsandboxed (CWE-427).
+ */
+export const SPM_APPTICS_RUN_SCRIPT = '${BUILD_DIR%/Build/*}/SourcePackages/checkouts/Apptics-SP/scripts/run';
+
+/** Identifies "Apptics pre build" phases written before the fix, which searched all of DerivedData. */
+export const LEGACY_SPM_SCRIPT_MARKER = 'find "$HOME/Library/Developer/Xcode/DerivedData"';
+
+/**
+ * The complete script the SPM integration wrote before the fix, as a Ruby regexp (\\A...\\z): only a
+ * phase whose script is exactly that template (any argument values) is upgraded in place. A phase
+ * the developer edited, even one that still contains the old search, is theirs and is left alone.
+ */
+export const LEGACY_SPM_SCRIPT_PATTERN =
+  '\\ASCRIPT_PATH=\\$\\(find "\\$HOME/Library/Developer/Xcode/DerivedData" -name "run" -path "\\*/SourcePackages/checkouts/Apptics\\*" \\| head -1\\); ' +
+  'if \\[ -n "\\$SCRIPT_PATH" \\]; then sh "\\$SCRIPT_PATH" --upload-symbols-for-configurations="[^"]*"' +
+  '(?: --config-file-path="[^"]*")?(?: --app-group-identifier="[^"]*")?(?: --upload-symbols-for-frameworks="[^"]*")?' +
+  '; fi; OUT_MARKER="\\$DERIVED_FILE_DIR/AppticsPreBuild\\.marker"; mkdir -p "\\$\\(dirname "\\$OUT_MARKER"\\)"; touch "\\$OUT_MARKER"\\z';
 
 /**
  * Some legacy integrations wrote PBXShellScriptBuildPhase names without quotes,
@@ -13,54 +40,86 @@ const execFileAsync = promisify(execFile);
  * helper rewrites those names with proper quoting so xcodebuild can open the
  * project before we proceed with integration.
  */
+/**
+ * Ruby that defines quote_group_source_trees(content): `sourceTree = <group>;` written unquoted
+ * becomes `sourceTree = "<group>";`, but only in code. Quoted strings and comments are copied
+ * unchanged, so a script phase whose text mentions it is not corrupted.
+ */
+export const RUBY_QUOTE_GROUP_SOURCE_TREES = `
+    require 'strscan'
+    def quote_group_source_trees(content)
+      ss = StringScanner.new(content)
+      out = +''
+      until ss.eos?
+        if (t = ss.scan(/"(?:[^"\\\\]|\\\\.)*"/m)) then out << t
+        elsif (t = ss.scan(%r{/\\*.*?\\*/}m)) then out << t
+        elsif ss.scan(/sourceTree = <group>;/) then out << 'sourceTree = "<group>";'
+        elsif (t = ss.scan(%r{[^"s/]+})) then out << t
+        else out << ss.getch
+        end
+      end
+      out
+    end
+`;
+
 export async function repairLegacyAppticsScriptNames(projectPath: string): Promise<boolean> {
   const pbxprojPath = await findPbxprojFile(projectPath);
   const xcodeprojPath = path.dirname(pbxprojPath);
   
   const script = `
     require 'xcodeproj'
+    require 'tmpdir'
+    ${RUBY_QUOTE_GROUP_SOURCE_TREES}
     proj_path = ARGV.shift
     pbxproj_path = File.join(proj_path, 'project.pbxproj')
     
     begin
-      project = Xcodeproj::Project.open(proj_path)
-      project.save
-      puts "Fixed"
-    rescue => e
+      # Opens: nothing to repair. Never re-saved here, since a save drops whatever this Xcodeproj
+      # version does not model (newer attributes) from a project that was fine.
+      Xcodeproj::Project.open(proj_path)
+      puts "NoFix"
+    rescue
       content = File.read(pbxproj_path)
-      original_content = content.dup
-      
-      content = content.gsub('sourceTree = <group>', 'sourceTree = "<group>"')
-      
-      lines = content.lines
+      fixed = quote_group_source_trees(content)
+      # Legacy defect: an outputPaths entry written as a bare $(DERIVED_FILE_DIR)/... token.
+      # Only a wholly unquoted token is quoted; Xcode's own "$(DERIVED_FILE_DIR)/x" is left alone.
+      lines = fixed.lines
       lines.each_with_index do |line, i|
-        if line.include?('outputPaths = (') && i + 1 < lines.length
-          next_line = lines[i + 1]
-          if next_line.include?('$(DERIVED_FILE_DIR)') && !next_line.include?('"$(DERIVED_FILE_DIR)"')
-            lines[i + 1] = next_line.gsub('$(DERIVED_FILE_DIR)', '"$(DERIVED_FILE_DIR)"')
+        next unless line.include?('outputPaths = (') && i + 1 < lines.length
+        lines[i + 1] = lines[i + 1].sub(/\\A(\\s*)(\\$\\(DERIVED_FILE_DIR\\)[^\\s",;()]*)(\\s*,?\\s*)\\z/) { "#{$1}\\"#{$2}\\"#{$3}" }
+      end
+      fixed = lines.join
+      if fixed == content
+        puts "NoFix"
+      else
+        # Written only if the result is a valid property list that Xcodeproj can now open; the
+        # project's own file stays as it was otherwise (it may fail for an unrelated reason, e.g.
+        # an object type newer than this Xcodeproj).
+        repaired = Dir.mktmpdir do |dir|
+          probe = File.join(dir, 'Probe.xcodeproj')
+          Dir.mkdir(probe)
+          probe_file = File.join(probe, 'project.pbxproj')
+          File.write(probe_file, fixed)
+          system('plutil', '-lint', '-s', probe_file) && begin
+            Xcodeproj::Project.open(probe)
+            true
+          rescue StandardError
+            false
           end
         end
-      end
-      content = lines.join
-      
-      if content != original_content
-        File.write(pbxproj_path, content)
-        # Try to open again after fix
-        begin
-          project = Xcodeproj::Project.open(proj_path)
-          project.save
+        if repaired
+          File.write(pbxproj_path, fixed)
           puts "Fixed"
-        rescue
-          puts "Fixed"
+        else
+          puts "NoFix"
         end
-      else
-        puts "NoFix"
       end
     end
   `;
   
   try {
     const { stdout } = await execFileAsync('ruby', ['-e', script, xcodeprojPath], {
+      env: toolEnvironment(),
       maxBuffer: 5 * 1024 * 1024
     });
     return stdout.includes('Fixed');
@@ -93,8 +152,8 @@ export function buildSPMScriptCommand(params: {
     'config.uploadFrameworks': uploadFrameworks
   });
 
-  let scriptCmd = `SCRIPT_PATH=$(find "$HOME/Library/Developer/Xcode/DerivedData" -name "run" -path "*/SourcePackages/checkouts/Apptics*" | head -1); if [ -n "$SCRIPT_PATH" ]; then sh "$SCRIPT_PATH" --upload-symbols-for-configurations="${uploadSymbolsConfigurations}"`;
-  
+  let scriptCmd = `SCRIPT_PATH="${SPM_APPTICS_RUN_SCRIPT}"; if [ -f "$SCRIPT_PATH" ]; then sh "$SCRIPT_PATH" --upload-symbols-for-configurations="${uploadSymbolsConfigurations}"`;
+
   if (configFilePath) {
     scriptCmd += ` --config-file-path="${configFilePath}"`;
   }
@@ -105,7 +164,7 @@ export function buildSPMScriptCommand(params: {
     scriptCmd += ` --upload-symbols-for-frameworks="${uploadFrameworks}"`;
   }
   
-  scriptCmd += `; fi; OUT_MARKER="${outputMarker}"; mkdir -p "$(dirname "$OUT_MARKER")"; touch "$OUT_MARKER"`;
+  scriptCmd += `; else echo "warning: Apptics run script not found at $SCRIPT_PATH (resolve the Apptics-SP package)"; fi; OUT_MARKER="${outputMarker}"; mkdir -p "$(dirname "$OUT_MARKER")"; touch "$OUT_MARKER"`;
 
   return scriptCmd;
 }
@@ -173,15 +232,18 @@ export async function addBuildScriptPhaseWithParser(
 export async function disableUserScriptSandboxing(params: {
   projectPath: string;
   targetName?: string;
+  /** Targets the integration changed; only they get the setting. Omitted: every target. */
+  targetNames?: string[];
 }) {
-  const { projectPath, targetName } = params;
+  const { projectPath, targetName, targetNames } = params;
+  const only = targetNames ?? (targetName ? [targetName] : []);
 
   try {
     const pbxprojPath = await findPbxprojFile(projectPath);
-    await setSandboxingWithRuby(pbxprojPath);
+    await setSandboxingWithRuby(pbxprojPath, only);
     return {
       success: true,
-      targetsModified: targetName ? [targetName] : ['All targets'],
+      targetsModified: only.length > 0 ? only : ['All targets'],
       message: 'User script sandboxing disabled via xcodeproj'
     };
   } catch (error: any) {
@@ -189,23 +251,28 @@ export async function disableUserScriptSandboxing(params: {
   }
 }
 
-async function setSandboxingWithRuby(pbxprojPath: string): Promise<void> {
+async function setSandboxingWithRuby(pbxprojPath: string, targetNames: string[]): Promise<void> {
   const xcodeprojPath = path.dirname(pbxprojPath);
+  // The Apptics run script (and CocoaPods' embed phase) read files they do not declare, so the
+  // integrated targets build with script sandboxing off. A target-level setting overrides the
+  // project's, so other targets (tests, widgets, frameworks) keep theirs. Saved only on change.
   const script = `
     require 'xcodeproj'
     proj_path = ARGV.shift
+    only = ARGV
     project = Xcodeproj::Project.open(proj_path)
-    project.build_configurations.each do |cfg|
+    changed = false
+    targets = only.empty? ? project.targets : project.targets.select { |t| only.include?(t.name) }
+    configs = targets.flat_map { |t| t.build_configurations }
+    configs += project.build_configurations if only.empty?
+    configs.each do |cfg|
+      next if cfg.build_settings['ENABLE_USER_SCRIPT_SANDBOXING'] == 'NO'
       cfg.build_settings['ENABLE_USER_SCRIPT_SANDBOXING'] = 'NO'
+      changed = true
     end
-    project.targets.each do |tgt|
-      tgt.build_configurations.each do |cfg|
-        cfg.build_settings['ENABLE_USER_SCRIPT_SANDBOXING'] = 'NO'
-      end
-    end
-    project.save
+    project.save if changed
   `;
-  await execFileAsync('ruby', ['-e', script, xcodeprojPath], { maxBuffer: 5 * 1024 * 1024 });
+  await execFileAsync('ruby', ['-e', script, xcodeprojPath, ...targetNames], { env: toolEnvironment(), maxBuffer: 5 * 1024 * 1024 });
 }
 
 export async function addBuildScriptPhaseWithRuby(
@@ -221,21 +288,35 @@ export async function addBuildScriptPhaseWithRuby(
     target_name = ARGV.shift
     phase_name = ARGV.shift
     shell_script = ARGV.shift
-    
+    legacy_pattern = Regexp.new(ARGV.shift)
+
     project = Xcodeproj::Project.open(proj_path)
     target = project.targets.find { |t| t.name == target_name }
     raise "Target #{target_name} not found" unless target
-    
+
     existing = target.shell_script_build_phases.find { |p| p.name == phase_name }
-    unless existing
+    if existing.nil?
       phase = target.new_shell_script_build_phase(phase_name)
       phase.shell_script = shell_script
       phase.output_paths = ['$(DERIVED_FILE_DIR)/AppticsPreBuild.marker']
+    elsif legacy_pattern.match?(existing.shell_script.to_s.strip)
+      # Upgrade a phase this tool wrote before the DerivedData-wide search was removed.
+      existing.shell_script = shell_script
+    elsif existing.shell_script.to_s.include?('Library/Developer/Xcode/DerivedData')
+      # Customised by the developer: left as is, reported so they can update it themselves.
+      print 'LEGACY_PHASE_CUSTOMISED'
     end
-    
+
     project.save
   `;
-  await execFileAsync('ruby', ['-e', script, xcodeprojPath, targetName, scriptName, scriptBody], {
+  const { stdout } = await execFileAsync('ruby', ['-e', script, xcodeprojPath, targetName, scriptName, scriptBody, LEGACY_SPM_SCRIPT_PATTERN], {
+    env: toolEnvironment(),
     maxBuffer: 5 * 1024 * 1024
   });
+  if (String(stdout).includes('LEGACY_PHASE_CUSTOMISED')) {
+    console.error(
+      `Warning: target ${targetName}: the existing "${scriptName}" phase was edited by hand and still searches all of ` +
+      `DerivedData for Apptics' run script; it was left unchanged. Point it at ${SPM_APPTICS_RUN_SCRIPT} instead.`
+    );
+  }
 }
