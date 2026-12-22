@@ -1,5 +1,6 @@
 import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
+import { toolEnvironment } from '../toolEnvironment';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -19,7 +20,7 @@ import {
   repairLegacyAppticsScriptNames
 } from './buildScriptPhase';
 import { addAppticsImport, addAppticsInitialization } from './entryInjection';
-import { resolveContainedPath } from '../pathContainment';
+import { assertBuildToolPathsContained, resolveContainedPath } from '../pathContainment';
 import {
   MIN_COCOAPODS_VERSION,
   MIN_IOS_DEPLOYMENT_TARGET,
@@ -31,13 +32,16 @@ import {
   ensureTargetHasProductDependency,
   assertTargetHasProductDependency,
   isVersionAtLeast,
+  listAllNativeTargets,
   normalizeTargets,
   resolveEntryFileForTarget
 } from './pbxprojUtils';
 import type { ApplePlatform } from './xcodeProjectParser';
 import { addSPMPackage } from './spmIntegration';
-import { fileExists, findPbxprojFile, openProject, getNativeTargets } from './utils';
+import { fileExists, findPbxprojFile, openProject, getNativeTargets, pbxprojStringValue } from './utils';
 import { readPodfileJSON } from '../../dependency-switcher/ios/podfileEditor';
+import { removeAppticsSPMPackage } from '../../dependency-switcher/ios/spmEditor';
+import { isAppticsPackageUrl } from './appticsPackageUrl';
 import { generateFailureReport, formatFailureReport } from './errorReporter';
 import { getBuildSettings, getToolVersions } from './xcodeProjectParser';
 import {
@@ -46,6 +50,9 @@ import {
   getSPMProductNamesForTarget
 } from './appticsOptionalModules';
 import { parseSwiftFile } from './swiftParser';
+import { assertValidSpmProductNames } from '../injectionGuards';
+import { inlineText } from '../untrustedContent';
+import { readRegularFileText, readWholeRegularFileText } from '../safeRead';
 
 /** Directories to skip when scanning project for Apptics init (avoid Pods, build, etc.) */
 const SCAN_SKIP_DIRS = new Set([
@@ -85,7 +92,8 @@ async function scanProjectForAppticsInit(
         if (filesChecked >= maxFiles) return;
         filesChecked++;
         try {
-          const content = await fs.readFile(path.join(dir, e.name), 'utf-8');
+          const content = await readRegularFileText(path.join(dir, e.name));
+          if (content === undefined) continue;
           if (!result.hasDirectInit && (content.includes('Apptics.initialize') || content.includes('[Apptics initialize'))) {
             result.hasDirectInit = true;
           }
@@ -186,11 +194,13 @@ function generateInstallationInstructions(
 export class BuildVerificationError extends Error {
   public readonly isBuildVerificationError = true;
   public readonly buildOutput: string | undefined;
+  public readonly buildErrors: string[];
 
-  constructor(message: string, buildOutput?: string) {
+  constructor(message: string, buildOutput?: string, buildErrors: string[] = []) {
     super(message);
     this.name = 'BuildVerificationError';
     this.buildOutput = buildOutput;
+    this.buildErrors = buildErrors;
     if (Error.captureStackTrace) {
       Error.captureStackTrace(this, BuildVerificationError);
     }
@@ -269,26 +279,31 @@ export async function verifyProjectBuilds(params: {
   projectPath: string;
   targetName: string;
   verbose?: boolean;
-}): Promise<{ success: boolean; message: string; buildOutput?: string }> {
+}): Promise<{ success: boolean; message: string; buildOutput?: string; buildErrors?: string[] }> {
   const { projectPath, targetName, verbose = false } = params;
-  
+  let workRoot: string | undefined;
+
   try {
     if (verbose) console.error('Verifying project builds successfully before integration...');
-    
+
     const buildSettings = await getBuildSettings(projectPath);
     const platformDestination = buildSettings.platform === 'macos'
       ? 'generic/platform=macOS'
       : 'generic/platform=iOS';
-    
+
     const pbxprojPath = await findPbxprojFile(projectPath);
     const xcodeprojPath = path.dirname(pbxprojPath);
     const xcodeprojName = path.basename(xcodeprojPath);
     const projectBaseName = xcodeprojName.replace(/\.xcodeproj$/, '');
     const workspacePath = path.join(projectPath, `${projectBaseName}.xcworkspace`);
     const workspaceExists = await fileExists(path.join(workspacePath, 'contents.xcworkspacedata'));
-    const derivedDataPath = path.join(os.tmpdir(), `AppticsVerifyBuild-${Date.now()}`);
+    // A fresh private directory (mkdtemp: random name, mode 0700), never a predictable one: the
+    // temp folder is shared, and a directory another local user pre-created at a guessable name
+    // could feed this build its own derived data or scripts (CWE-377 / CWE-379).
+    workRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'AppticsVerifyBuild-'));
+    const derivedDataPath = path.join(workRoot, 'DerivedData');
     const buildDir = path.join(derivedDataPath, 'Build');
-    const targetBuildDir = path.join(os.tmpdir(), `AppticsVerifyBuild-${Date.now()}-target`);
+    const targetBuildDir = path.join(workRoot, 'TargetBuild');
 
     // Build xcodebuild invocations as argument ARRAYS (execFile, no shell). Untrusted,
     // project-derived values (targetName, xcodeproj/workspace name) are passed as discrete
@@ -314,33 +329,37 @@ export async function verifyProjectBuilds(params: {
       `OBJROOT=${targetBuildDir}`
     ];
 
-    let buildArgs: string[] = workspaceExists
+    const buildArgs: string[] = workspaceExists
       ? ['-workspace', `${projectBaseName}.xcworkspace`, ...schemeBuildArgs, 'clean', 'build', ...commonBuildSettings]
       : ['-project', xcodeprojName, ...schemeBuildArgs, 'clean', 'build', ...commonBuildSettings];
-    let buildCommand = `xcodebuild ${buildArgs.join(' ')}`;
     let buildOutput = '';
     let buildSucceeded = false;
+
+    // xcodebuild writes into the project (Package.resolved, workspace data), following symlinks (CWE-59).
+    await assertBuildToolPathsContained(projectPath);
 
     try {
       const { stdout, stderr } = await execFileAsync('xcodebuild', buildArgs, {
         cwd: projectPath,
+        env: toolEnvironment(),
         maxBuffer: 10 * 1024 * 1024
       });
 
       buildOutput = stdout + stderr;
       buildSucceeded = buildOutput.includes('BUILD SUCCEEDED');
     } catch (error: any) {
-      const errMsg = error.message || '';
-      const output = (error.stdout || '') + (error.stderr || '');
-      if (errMsg.includes('scheme') || output.includes('scheme') || output.includes('derivedDataPath')) {
-        if (verbose) console.error('Scheme not found or derivedDataPath not allowed, trying direct target build...');
+      buildOutput = (error.stdout || '') + (error.stderr || '');
+      // Fall back to a -target build only when the scheme itself is missing. Any other failure is
+      // the project's real error and is reported as is: retrying with -target (which cannot see
+      // CocoaPods or workspace products) would replace it with an unrelated linker error.
+      if (isMissingSchemeOutput(`${error.message || ''}\n${buildOutput}`)) {
+        if (verbose) console.error('Scheme not found, trying direct target build...');
         // xcodebuild does NOT allow -target with -workspace; must use -project + -target for fallback
-        buildArgs = ['-project', xcodeprojName, ...targetBuildArgs, 'clean', 'build', ...commonBuildSettings];
-        buildCommand = `xcodebuild ${buildArgs.join(' ')}`;
-
+        const fallbackArgs = ['-project', xcodeprojName, ...targetBuildArgs, 'clean', 'build', ...commonBuildSettings];
         try {
-          const { stdout, stderr } = await execFileAsync('xcodebuild', buildArgs, {
+          const { stdout, stderr } = await execFileAsync('xcodebuild', fallbackArgs, {
             cwd: projectPath,
+            env: toolEnvironment(),
             maxBuffer: 10 * 1024 * 1024
           });
 
@@ -349,11 +368,9 @@ export async function verifyProjectBuilds(params: {
         } catch (targetError: any) {
           buildOutput = (targetError.stdout || '') + (targetError.stderr || '');
         }
-      } else {
-        buildOutput = (error.stdout || '') + (error.stderr || '');
       }
     }
-    
+
     if (buildSucceeded) {
       if (verbose) console.error('✓ Project builds successfully');
       const result: { success: boolean; message: string; buildOutput?: string } = {
@@ -364,36 +381,55 @@ export async function verifyProjectBuilds(params: {
         result.buildOutput = buildOutput;
       }
       return result;
-    } else {
-      const errorLines = buildOutput.split('\n').filter((line: string) => 
-        line.includes('error:') || line.includes('ERROR:')
-      );
-      
-      let errorMessage = 'Build failed with errors';
-      if (errorLines.length > 0) {
-        const meaningfulErrors = errorLines
-          .slice(0, 5)
-          .map((line: string) => line.trim())
-          .filter((line: string) => line.length > 0);
-        errorMessage = meaningfulErrors.join('; ');
-      } else if (buildOutput.includes('No such scheme') || buildOutput.includes('does not contain a scheme')) {
-        errorMessage = `Scheme "${targetName}" not found. Please ensure the scheme exists or specify the correct target name.`;
-      } else if (buildOutput.includes('No such target')) {
-        errorMessage = `Target "${targetName}" not found. Please ensure the target exists.`;
-      }
-      
-      return {
-        success: false,
-        message: `Project build failed: ${errorMessage}.`,
-        buildOutput: buildOutput
-      };
     }
+
+    // The compiler's error lines are the project's own text: returned separately as buildErrors
+    // (fenced as project output by the tool), never spliced into this message.
+    const buildErrors = projectBuildErrorLines(buildOutput);
+    let errorMessage = `${buildErrors.length} compiler error line(s), listed in buildErrors`;
+    if (buildErrors.length === 0) {
+      if (isMissingSchemeOutput(buildOutput)) {
+        errorMessage = `Scheme "${inlineText(targetName)}" not found. Please ensure the scheme exists or specify the correct target name`;
+      } else if (buildOutput.includes('No such target')) {
+        errorMessage = `Target "${inlineText(targetName)}" not found. Please ensure the target exists`;
+      } else {
+        errorMessage = 'xcodebuild reported no error lines; see the failure report for the full build output';
+      }
+    }
+
+    return {
+      success: false,
+      message: `Project build failed: ${errorMessage}.`,
+      buildOutput,
+      buildErrors
+    };
   } catch (error: any) {
     return {
       success: false,
       message: `Failed to verify project build: ${error.message}.`
     };
+  } finally {
+    if (workRoot) {
+      await fs.rm(workRoot, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
+}
+
+/** xcodebuild output saying the requested scheme does not exist. */
+function isMissingSchemeOutput(output: string): boolean {
+  return output.includes('does not contain a scheme') || output.includes('No such scheme');
+}
+
+/** Distinct compiler/build error lines (at most 10, each one line of at most 400 characters). */
+function projectBuildErrorLines(buildOutput: string): string[] {
+  const lines: string[] = [];
+  for (const raw of buildOutput.split('\n')) {
+    if (!raw.includes('error:') && !raw.includes('ERROR:')) continue;
+    const line = inlineText(raw, 400);
+    if (line && !lines.includes(line)) lines.push(line);
+    if (lines.length >= 10) break;
+  }
+  return lines;
 }
 
 export async function verifyAppticsIntegration(params: {
@@ -489,11 +525,10 @@ export async function verifyAppticsIntegration(params: {
     } else {
 
       // SPM verification
-      const packageRepositoryURL = 'https://github.com/zoho/Apptics-SP';
       const packageRefs = objects.XCRemoteSwiftPackageReference ?? {};
       const hasPackageRef = Object.values(packageRefs).some((ref: any) => {
         if (!ref || typeof ref !== 'object') return false;
-        return String(ref.repositoryURL ?? '') === packageRepositoryURL;
+        return isAppticsPackageUrl(ref.repositoryURL);
       });
       checks.packageManagerSetup = hasPackageRef;
       checks.appticsSDKConfigured = hasPackageRef;
@@ -562,7 +597,7 @@ export async function verifyAppticsIntegration(params: {
       missingSteps.push('Disable user script sandboxing (ENABLE_USER_SCRIPT_SANDBOXING = NO)');
     }
 
-    const entryContent = await fs.readFile(entryFilePath, 'utf-8');
+    const entryContent = await readWholeRegularFileText(entryFilePath, 'Entry file');
     
     if (language === 'objc') {
       checks.appticsImportPresent = entryContent.includes('#import <Apptics/Apptics.h>') || 
@@ -612,57 +647,13 @@ export async function verifyAppticsIntegration(params: {
   }
 }
 
-async function removeAppticsSPMArtifacts(projectPath: string, targetNames: string[]): Promise<void> {
-  const pbxprojPath = await findPbxprojFile(projectPath);
-  const parsed = await openProject(pbxprojPath);
-  const objects = parsed.objects;
-
-  const productSection = objects.XCSwiftPackageProductDependency ?? {};
-  const productIds = Object.entries(productSection)
-    .filter(([key, entry]) => {
-      if (key.endsWith('_comment')) return false;
-      if (!entry || typeof entry !== 'object') return false;
-      const name = String((entry as any).productName ?? '').toLowerCase();
-      return name === 'appticsanalytics';
-    })
-    .map(([key]) => key);
-
-  if (productIds.length > 0) {
-    const targets = getNativeTargets(parsed.project).filter((t) => targetNames.includes(t.name));
-    for (const tgt of targets) {
-      const deps: Array<{ value: string; comment?: string }> =
-        (tgt.target.packageProductDependencies as Array<{ value: string; comment?: string }>) ?? [];
-      tgt.target.packageProductDependencies = deps.filter((dep) => !productIds.includes(dep.value));
-    }
-
-    for (const id of productIds) {
-      delete productSection[id];
-      delete productSection[`${id}_comment`];
-    }
-  }
-
-  const packageRefs = objects.XCRemoteSwiftPackageReference ?? {};
-  const packageRefIds = Object.entries(packageRefs)
-    .filter(([key, entry]) => {
-      if (key.endsWith('_comment')) return false;
-      if (!entry || typeof entry !== 'object') return false;
-      const repo = String((entry as any).repositoryURL ?? '').toLowerCase();
-      return repo === 'https://github.com/zoho/apptics-sp';
-    })
-    .map(([key]) => key);
-
-  if (packageRefIds.length > 0) {
-    const projectPackageRefs = parsed.project.packageReferences ?? [];
-    parsed.project.packageReferences = projectPackageRefs.filter(
-      (ref: any) => !packageRefIds.includes(ref.value)
-    );
-    for (const id of packageRefIds) {
-      delete packageRefs[id];
-      delete packageRefs[`${id}_comment`];
-    }
-  }
-
-  await parsed.save();
+/**
+ * After a CocoaPods integration, remove an Apptics Swift package (in any URL spelling), its
+ * products and their build files, so the SDK is not linked twice. Script phases stay: the
+ * CocoaPods integration's own Apptics phase is one of them.
+ */
+async function removeAppticsSPMArtifacts(projectPath: string): Promise<void> {
+  await removeAppticsSPMPackage(await findPbxprojFile(projectPath));
 }
 
 export async function completeIOSIntegration(params: {
@@ -708,9 +699,27 @@ export async function completeIOSIntegration(params: {
   overwriteManagerFile = false,
   useManagerWrapper
   } = params;
-  const targets = await normalizeTargets(projectPath, targetName, targetNames);
-  if (targets.length === 0) {
-    throw new Error('No target names provided for integration.');
+  assertValidSpmProductNames([spmProductName], 'spmProductName');
+  const requestedTargets = await normalizeTargets(projectPath, targetName, targetNames);
+  // Notification Service Extension targets get only the package-level steps (the NSE pod or SPM
+  // product, the config file). The AppticsManager wrapper, the entry-file import and init and the
+  // check build are for app targets: Apptics app initialization is unavailable in an extension, so
+  // adding them to an NSE breaks its build. NSE targets need not be listed in targetNames.
+  const nseTargets = Array.from(new Set(notificationServiceExtensionTargetNames ?? []));
+  if (nseTargets.length > 0) {
+    const knownTargets = await listAllNativeTargets(projectPath);
+    const missing = nseTargets.filter((t) => !knownTargets.includes(t));
+    if (missing.length > 0) {
+      throw new Error(
+        `Notification Service Extension target(s) not found: ${missing.map((t) => inlineText(t)).join(', ')}. ` +
+          `Available targets: ${knownTargets.map((t) => inlineText(t)).join(', ')}`
+      );
+    }
+  }
+  const appTargets = requestedTargets.filter((t) => !nseTargets.includes(t));
+  const targets = Array.from(new Set([...appTargets, ...nseTargets]));
+  if (appTargets.length === 0) {
+    throw new Error('No app target provided for integration.');
   }
 
   // ── Fail-fast security pre-flight (runs before ANY project change) ─────────────
@@ -727,7 +736,7 @@ export async function completeIOSIntegration(params: {
     if (packageManager === 'cocoapods') {
       writeTargets.push({ label: 'Podfile', target: 'Podfile' });
     }
-    for (const tgt of targets) {
+    for (const tgt of appTargets) {
       try {
         const entry = await resolveEntryFileForTarget(projectPath, tgt, entryPoint, language, entryFilePath);
         writeTargets.push({ label: `entry file (${tgt})`, target: entry });
@@ -759,8 +768,10 @@ export async function completeIOSIntegration(params: {
     packageManager === 'spm'
       ? (spmProductName ?? getSPMCoreProductName(optionalModuleIds ?? []))
       : spmProductName;
-  const shouldCreateManager = createManagerFile !== false; // default: always create unless explicitly disabled
-  const managerWrapperFlag = useManagerWrapper ?? shouldCreateManager;
+  // The AppticsManager wrapper is Swift: by default it is created (and used for initialization) only
+  // in Swift projects; an Objective-C project initializes Apptics directly.
+  const shouldCreateManager = createManagerFile ?? language === 'swift';
+  const managerWrapperFlag = useManagerWrapper ?? (shouldCreateManager && language === 'swift');
 
   const stepsCompleted: string[] = [];
   const stepsFailed: string[] = [];
@@ -799,7 +810,7 @@ export async function completeIOSIntegration(params: {
     }
 
     if (verbose) console.error('Step 0: Verifying project builds successfully...');
-    for (const tgt of targets) {
+    for (const tgt of appTargets) {
       const buildVerification = await verifyProjectBuilds({
         projectPath,
         targetName: tgt,
@@ -813,8 +824,8 @@ export async function completeIOSIntegration(params: {
         // through integration so we can add the package dependency.
         const output = buildVerification.buildOutput ?? buildVerification.message ?? '';
         const missingAppticsModule =
-          output.includes("Unable to find module dependency: 'Apptics'") ||
-          output.includes("Unable to find module dependency: 'AppticsEventTracker'");
+          // Xcode 16-26 say "find", Xcode 27 says "resolve".
+          /Unable to (find|resolve) module dependency: 'Apptics(EventTracker)?'/.test(output);
         const missingAppticsManager =
           output.toLowerCase().includes("cannot find 'appticsmanager' in scope") ||
           output.includes("Use of unresolved identifier 'AppticsManager'");
@@ -826,17 +837,18 @@ export async function completeIOSIntegration(params: {
           continue;
         }
 
-        stepsFailed.push(`Build verification failed for ${tgt}: ${buildVerification.message}`);
+        stepsFailed.push(`Build verification failed for ${inlineText(tgt)}: ${buildVerification.message}`);
+        if (verbose && buildVerification.buildOutput) {
+          console.error(`Build output (truncated):\n${buildVerification.buildOutput.slice(-2000)}`);
+        }
         throw new BuildVerificationError(
-          `SDK integration stopped because the project build failed for target ${tgt}.\n\n${buildVerification.message}` +
-          (buildVerification.buildOutput && verbose
-            ? `\n\nBuild output (truncated):\n${buildVerification.buildOutput.slice(-2000)}`
-            : ''),
-          buildVerification.buildOutput
+          `SDK integration stopped because the project build failed for target ${inlineText(tgt)}. ${buildVerification.message}`,
+          buildVerification.buildOutput,
+          buildVerification.buildErrors
         );
       }
     }
-    stepsCompleted.push(`Project build verification passed for ${targets.join(', ')}`);
+    stepsCompleted.push(`Project build verification passed for ${appTargets.map((t) => inlineText(t)).join(', ')}`);
     
     if (verbose) console.error('Step 1: Checking prerequisites...');
     const prereqResult = await checkIOSPrerequisites(projectPath, packageManager);
@@ -892,10 +904,16 @@ export async function completeIOSIntegration(params: {
       targetNames: targets
     });
     integrationReport.configFileAdded = true;
-    stepsCompleted.push('Config file added');
+    const configSourceRelative = path.relative(projectPath, configFileSource);
+    // Say which file was used when it was not the project's own root config, so it is never silent.
+    stepsCompleted.push(
+      configSourceRelative === 'apptics-config.plist'
+        ? 'Config file added'
+        : `Config file added (copied from ${inlineText(configSourceRelative.startsWith('..') ? configFileSource : configSourceRelative, 400)})`
+    );
 
     if (verbose) console.error('Step 4: Disabling user script sandboxing...');
-    await disableUserScriptSandboxing({ projectPath });
+    await disableUserScriptSandboxing({ projectPath, targetNames: targets });
     integrationReport.sandboxingDisabled = true;
     stepsCompleted.push('User script sandboxing disabled');
 
@@ -906,7 +924,7 @@ export async function completeIOSIntegration(params: {
       integrationReport.dependenciesInstalled = true;
       stepsCompleted.push('Pods installed');
       // Ensure any lingering SPM artifacts are removed when using CocoaPods.
-      await removeAppticsSPMArtifacts(projectPath, targets);
+      await removeAppticsSPMArtifacts(projectPath);
     } else {
       integrationReport.dependenciesInstalled = true;
       stepsCompleted.push('SPM dependencies resolved');
@@ -942,7 +960,7 @@ export async function completeIOSIntegration(params: {
       if (verbose) console.error('Step 6: Adding Apptics manager wrapper...');
       const managerResult = await addAppticsManagerWrapper({
         projectPath,
-        targetNames: targets,
+        targetNames: appTargets,
         ...(managerFilePath ? { outputPath: managerFilePath } : {}),
         overwrite: overwriteManagerFile,
         ...(coreProductName ? { spmProductName: coreProductName } : {}),
@@ -959,7 +977,7 @@ export async function completeIOSIntegration(params: {
 
     // Resolve per-target entry files so sub-targets also receive imports/initialization.
     const entryFiles = new Map<string, string>(); // entryFilePath -> representative target
-    for (const tgt of targets) {
+    for (const tgt of appTargets) {
       const resolvedEntry = await resolveEntryFileForTarget(
         projectPath,
         tgt,
@@ -1099,15 +1117,16 @@ export async function completeIOSIntegration(params: {
       }
     }
     
+    // The full build output and the error's stack stay in the failure report file; the agent gets
+    // the message and, for a build failure, the compiler's error lines (fenced by the tool).
     return {
       success: false,
       stepsCompleted,
       stepsFailed: [...stepsFailed, error.message],
       integrationReport,
       message: `Integration failed: ${error.message}`,
-      error: error instanceof BuildVerificationError ? error : undefined,
-      failureReportPath,
-      failureReportFormatted
+      buildErrors: error instanceof BuildVerificationError && error.buildErrors.length > 0 ? error.buildErrors : undefined,
+      failureReportPath
     };
   }
 }

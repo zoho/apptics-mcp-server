@@ -1,6 +1,8 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
-import { fileExists, findPbxprojFile, genId, openProject, getNativeTargets } from './utils';
+import { readRegularFileText } from '../safeRead';
+import { targetFolderInProject } from '../pathContainment';
+import { fileExists, findPbxprojFile, genId, openProject, getNativeTargets, getIntegrationTargetNames } from './utils';
 
 export type AppEntryPoint = 'appDelegate' | 'swiftUI';
 
@@ -29,13 +31,20 @@ export async function listAllNativeTargets(projectPath: string): Promise<string[
   return getNativeTargets(parsed.project).map((t) => t.name);
 }
 
+/** The app targets ("all targets" for integration); every native target if there is no app target. */
+export async function listIntegrationTargets(projectPath: string): Promise<string[]> {
+  const pbxprojPath = await findPbxprojFile(projectPath);
+  const parsed = await openProject(pbxprojPath);
+  return getIntegrationTargetNames(parsed.project);
+}
+
 export async function normalizeTargets(
   projectPath: string,
   targetName?: string,
   targetNames?: string | string[]
 ): Promise<string[]> {
   if (targetNames === 'all') {
-    return listAllNativeTargets(projectPath);
+    return listIntegrationTargets(projectPath);
   }
   if (typeof targetNames === 'string' && targetNames.length > 0) {
     return [targetNames];
@@ -46,7 +55,7 @@ export async function normalizeTargets(
   if (targetName) {
     return [targetName];
   }
-  return listAllNativeTargets(projectPath);
+  return listIntegrationTargets(projectPath);
 }
 
 function normalizeVersionParts(version: string): number[] {
@@ -112,7 +121,8 @@ export async function findSwiftUIAppFileForTargetFolder(targetFolder: string): P
   return findFileByPredicate(targetFolder, async (candidate) => {
     if (!candidate.endsWith('.swift')) return false;
     try {
-      const content = await fs.readFile(candidate, 'utf-8');
+      const content = await readRegularFileText(candidate);
+      if (content === undefined) return false;
       const lines = content.split('\n');
       let hasMainAttribute = false;
       let hasAppStruct = false;
@@ -150,10 +160,10 @@ export async function resolveEntryFileForTarget(
   language: 'swift' | 'objc',
   fallbackEntry: string
 ): Promise<string> {
-  const targetFolder = path.join(projectPath, targetName);
-  const targetFolderExists = await fileExists(targetFolder);
+  // Only a folder inside the project: a target named "../x" must not make the scan read another folder.
+  const targetFolder = await targetFolderInProject(projectPath, targetName);
 
-  if (targetFolderExists) {
+  if (targetFolder) {
     if (language === 'swift') {
       if (entryPoint === 'swiftUI') {
         const swiftUI = await findSwiftUIAppFileForTargetFolder(targetFolder);

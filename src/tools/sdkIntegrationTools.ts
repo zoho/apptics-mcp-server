@@ -4,9 +4,12 @@ import fs from "fs/promises";
 import path from "path";
 import type { Dirent } from "fs";
 import { getAppticsClient, getAppticsSdkConfigClient } from "../appticsConfig.js";
-import { resolveContainedPath } from "../sdk-integration/pathContainment.js";
-import { BUILD_PHASE_ARG_RULE, POD_NAME_PATTERN, POD_NAME_RULE, isSafeBuildPhaseArg } from "../sdk-integration/injectionGuards.js";
+import { resolveContainedPath, targetFolderInProject, writeContainedFile } from "../sdk-integration/pathContainment.js";
+import { readRegularFileText } from "../sdk-integration/safeRead.js";
+import { apiDataText, apiListText, codeSpanText, inlineText, markdownText, projectOutputText, toolFailureResult, toolSuccessText, withFencedErrors } from "../sdk-integration/untrustedContent.js";
+import { BUILD_PHASE_ARG_RULE, POD_NAME_PATTERN, POD_NAME_RULE, SPM_PRODUCT_NAME_PATTERN, SPM_PRODUCT_NAME_RULE, isSafeBuildPhaseArg } from "../sdk-integration/injectionGuards.js";
 import { completeIOSIntegration, verifyAppticsIntegration } from "../sdk-integration/ios/index.js";
+import { appticsConfigFileValue, assertAppticsConfigContent, assertAppticsConfigFile, readAppticsConfigText, type AppticsConfigExpectation } from "../sdk-integration/ios/configFile.js";
 import { validateOptionalModuleIds, OPTIONAL_MODULE_IDS } from "../sdk-integration/ios/appticsOptionalModules.js";
 import { switchAppticsDependency } from "../dependency-switcher/ios/switcher.js";
 import { detectAppticsDependency } from "../dependency-switcher/ios/detectors.js";
@@ -15,6 +18,7 @@ import type { AppEntryPoint } from "../sdk-integration/ios/pbxprojUtils.js";
 
 /** A value embedded in the generated "Apptics pre build" shell script phase (see injectionGuards.ts). */
 const buildPhaseArg = z.string().refine(isSafeBuildPhaseArg, { message: `Invalid value. ${BUILD_PHASE_ARG_RULE}.` });
+const spmProductNameArg = z.string().regex(SPM_PRODUCT_NAME_PATTERN, `Invalid spmProductName. ${SPM_PRODUCT_NAME_RULE}.`);
 
 type IntegrationHints = {
   projectPath: string;
@@ -55,7 +59,16 @@ const DIRECTORY_SKIP_LIST = new Set([
   "DerivedData",
   "node_modules",
   ".build",
-  ".expo"
+  ".expo",
+  // Third-party checkouts: a config in a vendored SDK or its sample app belongs to someone else's app.
+  "Carthage",
+  "SourcePackages",
+  ".swiftpm",
+  "vendor",
+  "Vendor",
+  "ThirdParty",
+  "third_party",
+  "xcuserdata"
 ]);
 
 async function resolveIntegrationInputs(hints: IntegrationHints): Promise<ResolvedIntegrationInputs> {
@@ -122,46 +135,35 @@ async function resolveIntegrationInputs(hints: IntegrationHints): Promise<Resolv
   };
 }
 
-async function extractBundleIdFromProject(projectPath: string): Promise<string | null> {
+/**
+ * Literal PRODUCT_BUNDLE_IDENTIFIERs of the project's app targets, from every build configuration.
+ * Values built from build variables (`$(...)`) are skipped; [] when none can be read.
+ */
+async function projectAppBundleIds(projectPath: string): Promise<string[]> {
   try {
     const pbxprojPath = await findPbxprojPath(projectPath);
-    const { openProject, getNativeTargets } = await import('../sdk-integration/ios/utils.js');
+    const { openProject, getNativeTargets, isApplicationTarget, pbxprojStringValue } = await import('../sdk-integration/ios/utils.js');
     const parsed = await openProject(pbxprojPath);
     const objects = parsed.objects as Record<string, unknown>;
-    const buildConfigs = (objects.XCBuildConfiguration ?? {}) as Record<string, { buildSettings?: Record<string, string> } | undefined>;
-    const configLists = (objects.XCConfigurationList ?? {}) as Record<string, { buildConfigurations?: string[] } | undefined>;
-
-    // Prefer bundle ID from a native (app) target's build configuration
-    const nativeTargets = getNativeTargets(parsed.project);
-    for (const { target } of nativeTargets) {
+    const buildConfigs = (objects.XCBuildConfiguration ?? {}) as Record<string, { buildSettings?: Record<string, unknown> } | undefined>;
+    const configLists = (objects.XCConfigurationList ?? {}) as Record<string, { buildConfigurations?: unknown[] } | undefined>;
+    const ids = new Set<string>();
+    for (const { target } of getNativeTargets(parsed.project)) {
+      if (!isApplicationTarget(target)) continue;
       const listId = (target as { buildConfigurationList?: string }).buildConfigurationList;
-      if (!listId) continue;
-      const list = configLists[listId];
-      const configIds = list?.buildConfigurations;
+      const configIds = listId ? configLists[listId]?.buildConfigurations : undefined;
       if (!Array.isArray(configIds)) continue;
-      for (const configId of configIds) {
-        const config = buildConfigs[configId];
-        const buildSettings = config?.buildSettings;
-        const bundleId = buildSettings?.PRODUCT_BUNDLE_IDENTIFIER;
-        if (typeof bundleId === 'string' && bundleId.trim()) {
-          return bundleId.trim();
-        }
+      for (const entry of configIds) {
+        const configId = typeof entry === 'string' ? entry : (entry as { value?: string } | null)?.value;
+        const value = configId ? buildConfigs[configId]?.buildSettings?.PRODUCT_BUNDLE_IDENTIFIER : undefined;
+        if (typeof value !== 'string') continue;
+        const id = pbxprojStringValue(value.trim());
+        if (id && !id.includes('$')) ids.add(id);
       }
     }
-
-    // Fallback: any build configuration that has PRODUCT_BUNDLE_IDENTIFIER
-    for (const [key, config] of Object.entries(buildConfigs)) {
-      if (key.endsWith('_comment')) continue;
-      const buildSettings = (config as any)?.buildSettings;
-      const bundleId = buildSettings?.PRODUCT_BUNDLE_IDENTIFIER;
-      if (typeof bundleId === 'string' && bundleId.trim()) {
-        return bundleId.trim();
-      }
-    }
-
-    return null;
-  } catch (error) {
-    return null;
+    return [...ids];
+  } catch {
+    return [];
   }
 }
 
@@ -255,14 +257,16 @@ function formatPortalProjectList(options: ProjectSelectionOption[]): string {
   lines.push("### Portals and projects");
   lines.push("");
   for (const entry of grouped.values()) {
-    lines.push(`- **${entry.portalName}**`);
+    lines.push(`- **${markdownText(entry.portalName)}** — portalId: \`${codeSpanText(entry.portalId)}\``);
     for (const project of entry.projects) {
-      lines.push(`  - **${project.projectName}**`);
+      lines.push(`  - **${markdownText(project.projectName)}** — projectId: \`${codeSpanText(project.projectId)}\``);
     }
     lines.push("");
   }
   return lines.join("\n");
 }
+
+const MAX_LISTED_BUNDLE_IDS = 5;
 
 function formatIntegrationChoicesList(options: IosAppSelectionOption[]): string {
   const grouped = new Map<string, { portalName: string; portalId: string; projectName: string; projectId: string; apps: Array<{ appName: string; bundleIds: string[]; aaid: number; platform: AppPlatform }> }>();
@@ -297,13 +301,17 @@ function formatIntegrationChoicesList(options: IosAppSelectionOption[]): string 
   lines.push("Send back exactly one app selection (or just one `appAaid`).");
   lines.push("");
   for (const entry of grouped.values()) {
-    lines.push(`- **${entry.portalName}**`);
-    lines.push(`  - **${entry.projectName}**`);
+    lines.push(`- **${markdownText(entry.portalName)}** — portalId: \`${codeSpanText(entry.portalId)}\``);
+    lines.push(`  - **${markdownText(entry.projectName)}** — projectId: \`${codeSpanText(entry.projectId)}\``);
     for (const app of entry.apps) {
       const platformLabel = app.platform === "ios" ? "iOS" : app.platform === "android" ? "Android" : "Other";
-      lines.push(`    - **${app.appName}** — platform: \`${platformLabel}\` — aaid: \`${app.aaid}\``);
-      for (const bundleId of app.bundleIds) {
-        lines.push(`      - bundle: \`${bundleId}\``);
+      lines.push(`    - **${markdownText(app.appName)}** — platform: \`${platformLabel}\` — aaid: \`${app.aaid}\``);
+      // An identifier field can hold many bundle IDs; list a few so one app cannot flood the list.
+      for (const bundleId of app.bundleIds.slice(0, MAX_LISTED_BUNDLE_IDS)) {
+        lines.push(`      - bundle: \`${codeSpanText(bundleId)}\``);
+      }
+      if (app.bundleIds.length > MAX_LISTED_BUNDLE_IDS) {
+        lines.push(`      - and ${app.bundleIds.length - MAX_LISTED_BUNDLE_IDS} more bundle IDs`);
       }
     }
     lines.push("");
@@ -371,8 +379,10 @@ function normalizeProjectApplications(
     const platform = getAppPlatform(app);
     if (platformFilter !== "all" && platform !== platformFilter) continue;
     if (platform === "other") continue;
-    const aaid = app.aaid ?? Number(aaidStr);
-    if (!aaid) continue;
+    // The API's aaid (or its key) must be a plain positive integer: it is used in the download URL
+    // and in text returned to the agent.
+    const aaid = Number(app.aaid ?? aaidStr);
+    if (!Number.isSafeInteger(aaid) || aaid <= 0) continue;
     const appName = String(app.name ?? app.appname ?? app.identifier ?? `aaid:${aaid}`).trim();
     const identifiers = parseAppIdentifiers(String(app.identifier ?? "").trim(), appName);
     const looksDeleted = isDeletedLike(appName) || identifiers.some((id) => isDeletedLike(id));
@@ -421,8 +431,8 @@ async function fetchAllIosAppSelectionOptions(
         });
       }
     } catch (error) {
-      const message = String(error instanceof Error ? error.message : error).replace(/\s+/g, " ").trim();
-      failures?.push(`${project.portalName} / ${project.projectName}: ${message}`);
+      const message = inlineText(error instanceof Error ? error.message : error, 300);
+      failures?.push(`${inlineText(project.portalName)} / ${inlineText(project.projectName)}: ${message}`);
       continue;
     }
   }
@@ -466,11 +476,12 @@ async function resolveProjectSelectionByAppAaid(appAaid: number): Promise<{
   return resolved;
 }
 
-async function fetchConfigForSelectedProject(
+/** The selected Apptics app, looked up in its project. */
+async function selectedAppForProject(
   selectedProjectId: string,
   selectedPortalId: string,
   selectedAppAaid?: number
-): Promise<string> {
+): Promise<ConfigProjectApp> {
   const sdkConfigClient = getAppticsSdkConfigClient();
   const appsResponse = await sdkConfigClient.getApplications(selectedProjectId, selectedPortalId);
   const iosApps = normalizeProjectApplications(appsResponse);
@@ -483,7 +494,7 @@ async function fetchConfigForSelectedProject(
 
   if (typeof selectedAppAaid !== "number") {
     const available = iosApps
-      .map((app) => `- ${app.name || "Unnamed App"} — aaid: ${app.aaid}`)
+      .map((app) => `- ${inlineText(app.name || "Unnamed App")} — aaid: ${app.aaid}`)
       .join("\n");
     throw new Error(
       `appAaid is required for integration when downloading config from Apptics.\n` +
@@ -495,7 +506,7 @@ async function fetchConfigForSelectedProject(
   const selectedApp = iosApps.find((app) => app.aaid === selectedAppAaid);
   if (!selectedApp) {
     const available = iosApps
-      .map((app) => `- ${app.name || "Unnamed App"} — aaid: ${app.aaid}`)
+      .map((app) => `- ${inlineText(app.name || "Unnamed App")} — aaid: ${app.aaid}`)
       .join("\n");
     throw new Error(
       `Invalid appAaid (${selectedAppAaid}) for selected project.\n\n` +
@@ -503,50 +514,76 @@ async function fetchConfigForSelectedProject(
     );
   }
 
-  return sdkConfigClient.downloadConfigFile(selectedProjectId, selectedPortalId, selectedApp.aaid);
+  return selectedApp;
+}
+
+/** Base URL of the Apptics API configs are downloaded from (SERVER_URL must be on its domain). */
+function appticsApiBaseUrl(): string | undefined {
+  try {
+    return getAppticsClient().getAppticsUri();
+  } catch {
+    return undefined;
+  }
+}
+
+/** Download the selected app's config and refuse it unless it is a config for that app. */
+async function downloadConfigForSelectedApp(
+  selectedProjectId: string,
+  selectedPortalId: string,
+  selectedApp: ConfigProjectApp
+): Promise<string> {
+  const content = await getAppticsSdkConfigClient().downloadConfigFile(selectedProjectId, selectedPortalId, selectedApp.aaid);
+  const apiBaseUrl = appticsApiBaseUrl();
+  await assertAppticsConfigContent(content, {
+    bundleIds: selectedApp.identifiers,
+    ...(apiBaseUrl ? { apiBaseUrl } : {})
+  });
+  return content;
 }
 
 /**
  * If the bundle ID is registered in Apptics (any project), fetch and return its config plist content.
  * Returns null if credentials are missing, no match, or any API error (fallback to default config).
  */
-export async function tryFetchAppticsConfigForBundleId(bundleId: string): Promise<string | null> {
+export async function tryFetchAppticsConfigForBundleId(
+  bundleId: string
+): Promise<{ content: string } | { ambiguous: Array<{ portalId: string; projectId: string; aaid: number }> } | null> {
   if (!bundleId || !bundleId.trim()) {
     return null;
   }
+  let content: string;
   try {
     const client = getAppticsClient();
     const sdkConfigClient = getAppticsSdkConfigClient();
     const portalsResult = await client.getPortalsAndProjects();
     const pairs = getProjectPortalPairs(portalsResult);
+    // Every registered iOS app with this bundle ID, across all portals/projects: the same bundle ID
+    // in two projects must not silently resolve to whichever project is listed first.
+    const matches: Array<{ portalId: string; projectId: string; app: ConfigProjectApp }> = [];
     for (const { projectId, zsoId } of pairs) {
       try {
-        const appsResponse = await sdkConfigClient.getApplications(projectId, zsoId) as {
-          result?: string;
-          data?: Record<string, { identifier?: string; aaid?: number; brand?: string; type?: number }>;
-        };
-        const data = appsResponse?.data ?? {};
-        for (const aaidStr of Object.keys(data)) {
-          const app = data[aaidStr];
-          if (!app) continue;
-          if (app.identifier !== bundleId) continue;
-          const isIos = app.brand === "Apple" || app.type === 0;
-          if (!isIos) {
-            continue;
-          }
-          const aaid = app.aaid ?? Number(aaidStr);
-          if (!aaid) continue;
-          const plistContent = await sdkConfigClient.downloadConfigFile(projectId, zsoId, aaid);
-          return plistContent;
+        // Same normalization as the selection lists: iOS only, deleted apps skipped, valid aaid.
+        const apps = normalizeProjectApplications(await sdkConfigClient.getApplications(projectId, zsoId));
+        for (const app of apps) {
+          if (app.identifiers.includes(bundleId)) matches.push({ portalId: zsoId, projectId, app });
         }
       } catch (err) {
         continue;
       }
     }
-    return null;
+    if (matches.length === 0) return null;
+    if (matches.length > 1) {
+      return { ambiguous: matches.map((m) => ({ portalId: m.portalId, projectId: m.projectId, aaid: m.app.aaid })) };
+    }
+    const only = matches[0]!;
+    content = await sdkConfigClient.downloadConfigFile(only.projectId, only.portalId, only.app.aaid);
   } catch (err) {
     return null;
   }
+  // Outside the try: a config that fails the checks is reported as refused, not as "no config found".
+  const apiBaseUrl = appticsApiBaseUrl();
+  await assertAppticsConfigContent(content, { bundleIds: [bundleId], ...(apiBaseUrl ? { apiBaseUrl } : {}) });
+  return { content };
 }
 
 /**
@@ -600,69 +637,144 @@ async function resolveConfigFileSource(
   projectId?: string,
   appAaid?: number
 ): Promise<string> {
+  // Every config the integration uses is checked before anything changes: the SDK's build script
+  // reads it and the app reports to its SERVER_URL, whichever way it was found.
+  const apiBaseUrl = appticsApiBaseUrl();
+  // A downloaded config must be on the API's own data center; one already in the project (or named
+  // by the agent) may be another Zoho data center's, since an app can report to any of them.
+  const apiDomain: AppticsConfigExpectation = apiBaseUrl ? { apiBaseUrl } : {};
+  const domainOnly: AppticsConfigExpectation = { ...apiDomain, anyZohoDataCenter: true };
+  const selection = portalId && projectId && typeof appAaid === "number" ? { portalId, projectId, appAaid } : undefined;
+
   if (provided) {
     const candidate = resolveMaybeRelativePath(projectPath, provided);
     if (!candidate) {
       throw new Error("configFileSource is invalid.");
     }
     await ensurePathExists(candidate, "Apptics config file");
+    // A file the agent named gets the same checks as a download; with an app selection it must be that app's.
+    const expectation: AppticsConfigExpectation = selection
+      ? { ...apiDomain, bundleIds: (await selectedAppForProject(selection.projectId, selection.portalId, selection.appAaid)).identifiers }
+      : domainOnly;
+    await assertAppticsConfigFile(candidate, expectation, `configFileSource ${JSON.stringify(inlineText(candidate, 300))}`);
     return candidate;
   }
 
   const defaultPath = path.join(projectPath, "apptics-config.plist");
-  const existingConfigs = await findExistingAppticsConfigInProject(projectPath);
-  const existing = existingConfigs[0];
-  if (existing) {
-    return existing;
-  }
-  if (!(await pathExists(defaultPath))) {
-    if (!portalId || !projectId) {
-      let choicesText = "";
-      try {
-        const allChoices = await fetchAllIosAppSelectionOptions();
-        choicesText = allChoices.length > 0
-          ? formatIntegrationChoicesList(allChoices.slice(0, 250))
-          : "No iOS apps found in your accessible projects. Create portal/project/app in Apptics Console: https://apptics.zoho.com";
-      } catch {
-        choicesText = "Unable to fetch project/app choices right now.";
+  const rootConfigExists = await pathExists(defaultPath);
+
+  // An explicit app selection wins over any plist found in the tree: the user named the app, so a
+  // config for another app (a sibling app, a vendored SDK's sample) must never be used instead.
+  if (selection) {
+    const selectedApp = await selectedAppForProject(selection.projectId, selection.portalId, selection.appAaid);
+    const expectation: AppticsConfigExpectation = { ...apiDomain, bundleIds: selectedApp.identifiers };
+    if (rootConfigExists) {
+      const existingBundleId = await appticsConfigFileValue(defaultPath, "BUNDLE_ID");
+      const wanted = selectedApp.identifiers.map((id) => id.toLowerCase());
+      if (!existingBundleId || !wanted.includes(existingBundleId.toLowerCase())) {
+        throw new Error(
+          `The project already has apptics-config.plist for bundle ID ${inlineText(existingBundleId || "(none)")}, ` +
+            `but the selected app (aaid ${selectedApp.aaid}) is registered for ${selectedApp.identifiers.map((id) => inlineText(id)).join(", ")}. ` +
+            `It was left unchanged. Ask the user which app this project is: to integrate the selected app, they ` +
+            `remove or rename that file and you rerun; to keep it, rerun without portalId, projectId and appAaid.`
+        );
       }
-      throw new Error(
-        `No local apptics-config.plist found.\n\n` +
-        `Required pre-integration flow:\n` +
-        `1) choose one iOS app from the combined list below\n` +
-        `2) rerun integration with portalId, projectId, appAaid\n` +
-        `3) integration downloads matching config and continues\n\n` +
-        `Available choices (all portals/projects/apps):\n${choicesText}\n\n` +
-        `Missing inputs: ${[
-          !portalId ? "portalId" : "",
-          !projectId ? "projectId" : "",
-        ].filter(Boolean).join(", ")}`
+      const existing = await assertAppticsConfigFile(defaultPath, expectation, "the project's apptics-config.plist");
+      // A bundle ID is not unique across Apptics apps (any account can register it): the API key
+      // says which app the config reports to, so it must be the selected app's.
+      const selectedConfig = await readAppticsConfigText(
+        await downloadConfigForSelectedApp(selection.projectId, selection.portalId, selectedApp)
       );
+      if (!selectedConfig || existing.API_KEY !== selectedConfig.API_KEY) {
+        throw new Error(
+          `The project's apptics-config.plist is for bundle ID ${inlineText(existingBundleId)} but not for the selected app ` +
+            `(aaid ${selectedApp.aaid}): its API key is not that app's. It was left unchanged. Ask the user which app this ` +
+            `project reports to: to integrate the selected app, they remove or rename that file and you rerun; to keep it, ` +
+            `rerun without portalId, projectId and appAaid.`
+        );
+      }
+      return defaultPath;
     }
-
-    if (typeof appAaid !== "number") {
-      const sdkConfigClient = getAppticsSdkConfigClient();
-      const appsResponse = await sdkConfigClient.getApplications(projectId, portalId);
-      const iosApps = normalizeProjectApplications(appsResponse);
-      const available = iosApps.length > 0
-        ? iosApps
-            .map((app) => `- ${app.name || "Unnamed App"} — aaid: ${app.aaid}`)
-            .join("\n")
-        : "No iOS apps found for the selected project.";
-      throw new Error(
-        `appAaid is required when apptics-config.plist is missing.\n\n` +
-        `Selected project: portalId=${portalId}, projectId=${projectId}\n` +
-        `Choose one app from below and rerun with appAaid:\n${available}`
-      );
-    }
-
-    const configFromApptics = await fetchConfigForSelectedProject(projectId, portalId, appAaid);
+    const configFromApptics = await downloadConfigForSelectedApp(selection.projectId, selection.portalId, selectedApp);
     // Canonicalize the destination and refuse to follow symlinks escaping the project.
     const safeDefaultPath = await resolveContainedPath(projectPath, "apptics-config.plist");
-    await fs.writeFile(safeDefaultPath, configFromApptics, "utf-8");
+    await writeContainedFile(projectPath, safeDefaultPath, configFromApptics);
     return safeDefaultPath;
   }
-  return defaultPath;
+
+  if (rootConfigExists) {
+    await assertAppticsConfigFile(defaultPath, domainOnly, "the project's apptics-config.plist");
+    return defaultPath;
+  }
+  const existingConfigs = await findExistingAppticsConfigInProject(projectPath);
+  if (existingConfigs.length === 1) {
+    const only = existingConfigs[0]!;
+    const relative = inlineText(path.relative(projectPath, only), 300);
+    const values = await assertAppticsConfigFile(only, domainOnly, JSON.stringify(relative));
+    // A config somewhere in the tree may be a vendored SDK's sample: use it only when it is for
+    // one of this project's own apps (when their bundle IDs can be read).
+    const ownIds = await projectAppBundleIds(projectPath);
+    const bundleId = String(values.BUNDLE_ID);
+    if (ownIds.length > 0 && !ownIds.some((id) => id.toLowerCase() === bundleId.toLowerCase())) {
+      throw new Error(
+        `Found one Apptics config, ${relative}, but it is for bundle ID ${inlineText(bundleId)} and this project's app ` +
+          `targets use ${ownIds.slice(0, 5).map((id) => inlineText(id)).join(", ")}, so it was not used. Ask the user: if it ` +
+          `is this app's config, rerun with configFileSource set to it; otherwise pass portalId, projectId and appAaid ` +
+          `to download the selected app's config.`
+      );
+    }
+    return only;
+  }
+  if (existingConfigs.length > 1) {
+    // Several configs (Staging/Prod, or one per app in a monorepo): which one is the user's call.
+    const listed = existingConfigs
+      .slice(0, 20)
+      .map((file) => `- ${inlineText(path.relative(projectPath, file))}`)
+      .join("\n");
+    throw new Error(
+      `Found ${existingConfigs.length} Apptics config files in the project and none at its root, so none was picked:\n${listed}\n` +
+        `Ask the user which one belongs to this app and rerun with configFileSource set to it ` +
+        `(or pass portalId, projectId and appAaid to download the config for a selected app).`
+    );
+  }
+
+  if (!portalId || !projectId) {
+    let choicesText = "";
+    try {
+      const allChoices = await fetchAllIosAppSelectionOptions();
+      choicesText = allChoices.length > 0
+        ? formatIntegrationChoicesList(allChoices.slice(0, 250))
+        : "No iOS apps found in your accessible projects. Create portal/project/app in Apptics Console: https://apptics.zoho.com";
+    } catch {
+      choicesText = "Unable to fetch project/app choices right now.";
+    }
+    throw new Error(
+      `No local apptics-config.plist found.\n\n` +
+      `Required pre-integration flow:\n` +
+      `1) choose one iOS app from the combined list below\n` +
+      `2) rerun integration with portalId, projectId, appAaid\n` +
+      `3) integration downloads matching config and continues\n\n` +
+      `Available choices (all portals/projects/apps):\n${choicesText}\n\n` +
+      `Missing inputs: ${[
+        !portalId ? "portalId" : "",
+        !projectId ? "projectId" : "",
+      ].filter(Boolean).join(", ")}`
+    );
+  }
+
+  const sdkConfigClient = getAppticsSdkConfigClient();
+  const appsResponse = await sdkConfigClient.getApplications(projectId, portalId);
+  const iosApps = normalizeProjectApplications(appsResponse);
+  const available = iosApps.length > 0
+    ? iosApps
+        .map((app) => `- ${inlineText(app.name || "Unnamed App")} — aaid: ${app.aaid}`)
+        .join("\n")
+    : "No iOS apps found for the selected project.";
+  throw new Error(
+    `appAaid is required when apptics-config.plist is missing.\n\n` +
+    `Selected project: portalId=${portalId}, projectId=${projectId}\n` +
+    `Choose one app from below and rerun with appAaid:\n${available}`
+  );
 }
 
 function resolveMaybeRelativePath(projectPath: string, maybePath?: string): string | undefined {
@@ -694,31 +806,11 @@ async function pathExists(candidate: string): Promise<boolean> {
 }
 
 async function findPbxprojPath(projectPath: string): Promise<string> {
-  // Check if projectPath is already pointing to project.pbxproj
-  if (projectPath.endsWith('project.pbxproj')) {
-    const stats = await fs.stat(projectPath).catch(() => null);
-    if (stats?.isFile()) {
-      return projectPath;
-    }
-  }
-  
-  // Check if projectPath is already a .xcodeproj directory
-  if (projectPath.endsWith('.xcodeproj')) {
-    const pbxprojPath = path.join(projectPath, 'project.pbxproj');
-    const stats = await fs.stat(pbxprojPath).catch(() => null);
-    if (stats?.isFile()) {
-      return pbxprojPath;
-    }
-    // If it's a .xcodeproj directory but project.pbxproj doesn't exist, go up one level
-    projectPath = path.dirname(projectPath);
-  }
-  
-  const entries = await fs.readdir(projectPath);
-  const xcodeproj = entries.find((entry) => entry.endsWith(".xcodeproj"));
-  if (!xcodeproj) {
-    throw new Error(`No .xcodeproj found under ${projectPath}`);
-  }
-  return path.join(projectPath, xcodeproj, "project.pbxproj");
+  // Same contained lookup the integration uses: a .xcodeproj or project.pbxproj that is a symlink
+  // escaping the project is refused instead of being read (it would disclose another project's
+  // targets and settings).
+  const { findPbxprojFile } = await import('../sdk-integration/ios/utils.js');
+  return findPbxprojFile(projectPath);
 }
 
 async function listProjectTargets(projectPath: string): Promise<string[]> {
@@ -727,6 +819,14 @@ async function listProjectTargets(projectPath: string): Promise<string[]> {
   const parsed = await openProject(pbxprojPath);
   const nativeTargets = getNativeTargets(parsed.project);
   return nativeTargets.map((t: { name: string }) => t.name);
+}
+
+/** What "all" means for integration: the app targets (not extensions, tests or frameworks). */
+async function listIntegrationTargets(projectPath: string): Promise<string[]> {
+  const pbxprojPath = await findPbxprojPath(projectPath);
+  const { openProject, getIntegrationTargetNames } = await import('../sdk-integration/ios/utils.js');
+  const parsed = await openProject(pbxprojPath);
+  return getIntegrationTargetNames(parsed.project);
 }
 
 async function inferTargetName(projectPath: string): Promise<string | undefined> {
@@ -764,7 +864,10 @@ async function resolveTargetNames(
         "No PBXNativeTarget entries found. Provide targetNames explicitly."
       );
     }
-    return normalizeList(discoveredTargets);
+    // App targets only: an app extension cannot call the Apptics app initialization (unavailable
+    // in extensions), so adding the wrapper and init to it breaks its build. Extensions are
+    // integrated only when named (notificationServiceExtensionTargetNames for the NSE module).
+    return normalizeList(await listIntegrationTargets(projectPath));
   }
 
   if (Array.isArray(providedTargetNames) && providedTargetNames.length > 0) {
@@ -980,9 +1083,10 @@ async function findAppDelegateFile(projectPath: string): Promise<AppDelegateMatc
 async function findSwiftUIAppFileForTarget(projectPath: string, targetName?: string): Promise<string | undefined> {
   if (!targetName) return undefined;
   
-  // First try: look in directory named after target
-  const targetDir = path.join(projectPath, targetName);
-  if (await pathExists(targetDir)) {
+  // First try: look in directory named after target (only a folder inside the project: a target
+  // named "../x" must not make the scan read another folder)
+  const targetDir = await targetFolderInProject(projectPath, targetName);
+  if (targetDir) {
     const result = await findSwiftUIAppFile(targetDir);
     if (result) return result;
   }
@@ -996,7 +1100,7 @@ async function findSwiftUIAppFileForTarget(projectPath: string, targetName?: str
   });
   if (allSwiftFiles) {
     try {
-      const content = await fs.readFile(allSwiftFiles, 'utf-8');
+      const content = (await readRegularFileText(allSwiftFiles)) ?? '';
       const lines = content.split('\n');
       for (const line of lines) {
         const trimmed = line.trim();
@@ -1014,9 +1118,9 @@ async function findSwiftUIAppFileForTarget(projectPath: string, targetName?: str
 async function findAppDelegateFileForTarget(projectPath: string, targetName?: string): Promise<AppDelegateMatch | undefined> {
   if (!targetName) return undefined;
   
-  // First try: look in directory named after target
-  const targetDir = path.join(projectPath, targetName);
-  if (await pathExists(targetDir)) {
+  // First try: look in directory named after target (inside the project only)
+  const targetDir = await targetFolderInProject(projectPath, targetName);
+  if (targetDir) {
     const swiftPath = await findFileByPredicate(targetDir, async (candidate) =>
       candidate.endsWith("AppDelegate.swift")
     );
@@ -1057,7 +1161,7 @@ async function findAppDelegateFileForTarget(projectPath: string, targetName?: st
 
 async function readFileSnippet(filePath: string, maxLength: number): Promise<string> {
   try {
-    const content = await fs.readFile(filePath, "utf8");
+    const content = (await readRegularFileText(filePath, maxLength * 4)) ?? "";
     return content.slice(0, maxLength);
   } catch {
     return "";
@@ -1109,11 +1213,11 @@ export function registerSdkIntegrationTools(server: McpServer): void {
   server.registerTool("list_apptics_portals_projects_for_integration", {
     description: "Lists all accessible Apptics portals and projects as a nested Markdown list only (no recommendations, no tables).",
     inputSchema: {}
-  }, async () => {
+  }, withFencedErrors(async () => {
     const portalsResult = await getAppticsClient().getPortalsAndProjects();
     const options = getProjectSelectionOptions(portalsResult);
     const text = options.length > 0
-      ? formatPortalProjectList(options)
+      ? apiListText(formatPortalProjectList(options))
       : [
           "No portals/projects found in your Apptics account.",
           "Create a portal and project in Apptics Console: https://apptics.zoho.com",
@@ -1122,7 +1226,7 @@ export function registerSdkIntegrationTools(server: McpServer): void {
     return {
       content: [{ type: "text" as const, text }]
     };
-  });
+  }));
 
   server.registerTool("list_apptics_ios_integration_choices", {
     description: "Lists selectable apps across all accessible portals/projects as a nested Markdown list only (portalId, projectId, appAaid). Supports platform filter: ios/android/all. Excludes deleted-like entries by default. MUST return the full list with no omissions or summarization.",
@@ -1132,28 +1236,17 @@ export function registerSdkIntegrationTools(server: McpServer): void {
       projectId: z.string().optional().describe("Optional project filter to list apps only under a selected project. Provide only one projectId."),
       includeDeleted: z.boolean().optional().default(false).describe("Include deleted-like app entries. Defaults to false.")
     }
-  }, async ({ platform, portalId, projectId, includeDeleted }) => {
+  }, withFencedErrors(async ({ platform, portalId, projectId, includeDeleted }) => {
     const options = await fetchAllIosAppSelectionOptions(platform ?? "ios", portalId, projectId, includeDeleted ?? false);
     const text = options.length > 0
-      ? formatIntegrationChoicesList(options)
+      ? apiListText(formatIntegrationChoicesList(options))
       : `No ${platform ?? "ios"} apps found across accessible projects.`;
-    const structuredContent = {
-      selections: options.map((option) => ({
-        portalName: option.portalName,
-        portalId: option.portalId,
-        projectName: option.projectName,
-        projectId: option.projectId,
-        appName: option.appName,
-        bundleIds: option.appIdentifiers,
-        appAaid: option.aaid,
-        platform: option.platform
-      }))
-    };
+    // Text content only: structuredContent would hand the same account-member-written names to
+    // the model outside the markdown sanitisation above.
     return {
-      content: [{ type: "text" as const, text }],
-      structuredContent
+      content: [{ type: "text" as const, text }]
     };
-  });
+  }));
 
   // Fetch Apptics config by bundle ID (e.g. to download apptics-config.plist for a registered app)
   server.registerTool("fetch_apptics_config_by_bundle_id", {
@@ -1161,24 +1254,36 @@ export function registerSdkIntegrationTools(server: McpServer): void {
     inputSchema: {
       bundleId: z.string().describe("iOS bundle ID to fetch config for (e.g. com.example.app)")
     }
-  }, async ({ bundleId }) => {
-    const configContent = await tryFetchAppticsConfigForBundleId(bundleId);
-    if (configContent) {
+  }, withFencedErrors(async ({ bundleId }) => {
+    const found = await tryFetchAppticsConfigForBundleId(bundleId);
+    if (found && 'ambiguous' in found) {
       return {
         content: [{
           type: 'text' as const,
-          text: `Config found for ${bundleId}\n\nPreview (first 500 chars):\n${configContent.substring(0, 500)}${configContent.length > 500 ? '...' : ''}\n\nFull length: ${configContent.length} bytes`
+          text: `Bundle ID ${inlineText(bundleId)} is registered in ${found.ambiguous.length} Apptics apps, so no config was picked. ` +
+            `Use list_apptics_ios_integration_choices and pass portalId, projectId and appAaid for the one you mean:\n` +
+            found.ambiguous.map((m) => `- portalId ${inlineText(m.portalId)}, projectId ${inlineText(m.projectId)}, appAaid ${m.aaid}`).join('\n')
+        }]
+      };
+    }
+    if (found) {
+      const configContent = found.content;
+      return {
+        content: [{
+          type: 'text' as const,
+          text: `Config found for ${inlineText(bundleId)} (${configContent.length} bytes). Preview of the first 500 characters:\n` +
+            apiDataText(configContent.substring(0, 500))
         }]
       };
     } else {
       return {
         content: [{
           type: 'text' as const,
-          text: `No config found for bundle ID: ${bundleId}. Ensure the app is registered in Apptics and the bundle ID is correct.`
+          text: `No config found for bundle ID: ${inlineText(bundleId)}. Ensure the app is registered in Apptics and the bundle ID is correct.`
         }]
       };
     }
-  });
+  }));
 
   // iOS SDK Integration Tool
   server.registerTool("integrate_apptics_ios_sdk", {
@@ -1275,7 +1380,7 @@ OPTIONAL MODULES: When the user asks for extra features, pass the corresponding 
 - "add push messaging" or "Apptics Messaging" → optionalModules: ["messaging"]
 - "add cross promotion" or "AppticsCrossPromotion" → optionalModules: ["crossPromotion"]
 - "add privacy shield" or "AppticsPrivacyShield" → optionalModules: ["privacyShield"]
-- "add Notification Service Extension" or "push notification content extension" → optionalModules: ["notificationServiceExtension"]; also pass notificationServiceExtensionTargetNames with the NSE target name(s) and include those targets in targetNames.
+- "add Notification Service Extension" or "push notification content extension" → optionalModules: ["notificationServiceExtension"]; also pass notificationServiceExtensionTargetNames with the NSE target name(s). They need not be listed in targetNames: NSE targets get only the NSE package and config, never the AppticsManager wrapper or app initialization.
 - "add all optional modules" → optionalModules: ["remoteConfig", "feedbackKit", "rateUs", "crashKit", "apiTracker", "inAppUpdate", "messaging", "crossPromotion", "privacyShield"] (add notificationServiceExtension + notificationServiceExtensionTargetNames if the project has an NSE target).
 - No mention of optional features → omit optionalModules (core only).
 
@@ -1285,13 +1390,15 @@ PACKAGE MANAGER BEHAVIOR FOR OPTIONAL MODULES:
 - CocoaPods: optional modules add separate pods (e.g. AppticsRemoteConfig, AppticsFeedbackKit) per requested module.
 - SPM: Apptics-SP supports per-module products. By default only the core product (AppticsAnalytics or AppticsAnalyticscoreWithKSCrash when crashKit is requested) is added. When optionalModules are requested, add the corresponding SPM products per module (e.g. AppticsRemoteConfig, AppticsFeedbackKitSwift) in addition to config and AppticsManager extensions.
 
-This is a complete, automated integration tool that modifies Xcode project files directly.`,
+This is a complete, automated integration tool that modifies Xcode project files directly.
+
+TRUST: this tool builds the project. It runs \`xcodebuild\` (which executes the project's own Run Script build phases) and, for CocoaPods, \`pod install\` (which evaluates the project's Podfile as Ruby). That is the same code that runs when the developer builds the project in Xcode. Use it only on a project the user trusts as much as building it. If the project came from an untrusted source (a downloaded sample, a repository the user has not reviewed), tell the user that integrating it runs its build scripts and get their go-ahead first.`,
     inputSchema: {
       projectPath: z.string().describe("Absolute path to the iOS Xcode project directory"),
       packageManager: z.enum(["cocoapods", "spm"]).optional().default("spm").describe("Package manager to use for SDK integration. 'cocoapods' for CocoaPods or 'spm' for Swift Package Manager. Defaults to 'spm' if not specified."),
-      spmProductName: z.string().optional().describe("SPM package product name (e.g., 'AppticsAnalytics'). If not specified, defaults to 'AppticsAnalytics' for both Swift and Objective-C projects. Note: 'Apptics' is a binary target but not a product; 'AppticsAnalytics' is the main product that includes Apptics and all core functionality."),
+      spmProductName: spmProductNameArg.optional().describe("SPM package product name (e.g., 'AppticsAnalytics'). If not specified, defaults to 'AppticsAnalytics' for both Swift and Objective-C projects. Note: 'Apptics' is a binary target but not a product; 'AppticsAnalytics' is the main product that includes Apptics and all core functionality."),
       targetName: z.string().optional().describe("Xcode target name. Defaults to the .xcodeproj name. DEPRECATED: Prefer using targetNames parameter instead."),
-      targetNames: z.union([z.literal("all"), z.array(z.string()), z.string()]).optional().describe("List of Xcode targets to integrate. Pass \"all\" to integrate every discovered target. When user mentions a specific target name (e.g., 'in the SubB target', 'for SubB'), extract the target name and pass it here as a string. For multiple targets, pass an array of strings. Examples: 'SubB' for single target, ['SubB', 'MainApp'] for multiple, 'all' for all targets."),
+      targetNames: z.union([z.literal("all"), z.array(z.string()), z.string()]).optional().describe("List of Xcode targets to integrate. Pass \"all\" (the default) to integrate every app target; app extensions, test bundles and frameworks are skipped unless named here. When user mentions a specific target name (e.g., 'in the SubB target', 'for SubB'), extract the target name and pass it here as a string. For multiple targets, pass an array of strings. Examples: 'SubB' for single target, ['SubB', 'MainApp'] for multiple, 'all' for all targets."),
       language: z.enum(["swift", "objc"]).optional().describe("Project language. Defaults to Swift when detectable."),
       configFileSource: z.string().optional().describe("Path to the apptics-config.plist file. Defaults to <projectPath>/apptics-config.plist."),
       alternateBundleId: z.string().optional().describe("Deprecated. Bundle-ID based config selection is no longer used in the integration flow."),
@@ -1302,7 +1409,7 @@ This is a complete, automated integration tool that modifies Xcode project files
       swiftUIAppPath: z.string().optional().describe("Absolute or project-relative path to the SwiftUI App entry file (e.g., MyApp.swift). Only needed if auto-detection fails."),
       appEntryPoint: z.enum(["appDelegate","swiftUI"]).optional().describe("Where to insert the Apptics initialization. Defaults to 'swiftUI' when a SwiftUI @main App is detected; otherwise 'appDelegate'."),
       verbose: z.boolean().optional().default(true).describe("Enable verbose mode for SDK initialization"),
-      createAppticsManagerFile: z.boolean().optional().default(true).describe("Set to true to generate an AppticsManager.swift convenience wrapper inside the project."),
+      createAppticsManagerFile: z.boolean().optional().describe("Generate an AppticsManager.swift convenience wrapper inside the project. Defaults to true for Swift projects and false for Objective-C projects (the wrapper is Swift)."),
       appticsManagerFilePath: z.string().optional().describe("Optional absolute or project-relative path where AppticsManager.swift should be written. Defaults to <projectPath>/AppticsManager.swift."),
       overwriteAppticsManagerFile: z.boolean().optional().describe("Overwrite AppticsManager.swift if it already exists."),
       useAppticsManagerWrapper: z.boolean().optional().describe("Use AppticsManager shared wrapper for initialization/tracking. Defaults to true when createAppticsManagerFile is true."),
@@ -1319,7 +1426,7 @@ This is a complete, automated integration tool that modifies Xcode project files
         configFilePath: buildPhaseArg.optional().describe("Optional custom path to apptics-config.plist if not in project root")
       }).optional()
     }
-  }, async({
+  }, withFencedErrors(async({
     projectPath,
     packageManager,
     spmProductName,
@@ -1348,6 +1455,14 @@ This is a complete, automated integration tool that modifies Xcode project files
     let resolvedProjectId = projectId;
     if (typeof appAaid === "number" && (!resolvedPortalId || !resolvedProjectId)) {
       const resolvedSelection = await resolveProjectSelectionByAppAaid(appAaid);
+      // A given ID that disagrees with where the app actually is means the selection is mixed up.
+      if ((portalId && portalId !== resolvedSelection.portalId) || (projectId && projectId !== resolvedSelection.projectId)) {
+        throw new Error(
+          `appAaid ${appAaid} is in portalId ${inlineText(resolvedSelection.portalId)}, projectId ${inlineText(resolvedSelection.projectId)}, ` +
+            `not the ${portalId ? `portalId ${inlineText(portalId)}` : `projectId ${inlineText(projectId)}`} given. ` +
+            `Rerun with the matching portalId, projectId and appAaid from list_apptics_ios_integration_choices.`
+        );
+      }
       resolvedPortalId = resolvedSelection.portalId;
       resolvedProjectId = resolvedSelection.projectId;
     }
@@ -1415,7 +1530,7 @@ This is a complete, automated integration tool that modifies Xcode project files
           responseData.needsConfirmation = switchResult.needsConfirmation;
           responseData.message = `Switch requires confirmation (e.g. confirmSpmSwitch: true when switching to SPM).`;
         }
-        return { content: [{ type: 'text' as const, text: JSON.stringify(responseData, null, 2) }] };
+        return toolFailureResult(responseData);
       }
       if (verbose) {
         console.error(`Switched to ${requestedPM}. Proceeding with config, entry, and manager steps...`);
@@ -1439,8 +1554,10 @@ This is a complete, automated integration tool that modifies Xcode project files
       config
     };
 
+    // AppticsManager is a Swift wrapper: created by default only for Swift projects. An Objective-C
+    // project calls Apptics directly unless the caller explicitly asks for the wrapper.
     integrationParams.createManagerFile =
-      typeof createAppticsManagerFile !== "undefined" ? createAppticsManagerFile : true;
+      typeof createAppticsManagerFile !== "undefined" ? createAppticsManagerFile : resolvedInputs.language === "swift";
     if (typeof appticsManagerFilePath !== "undefined") {
       const resolvedManagerPath = resolveMaybeRelativePath(resolvedInputs.projectPath, appticsManagerFilePath);
       if (resolvedManagerPath) {
@@ -1510,13 +1627,19 @@ This is a complete, automated integration tool that modifies Xcode project files
       };
     }
 
-    return {
-      content: [{
-        type: 'text', 
-        text: JSON.stringify(responseData, null, 2)
-      }]
-    };
-  });
+    // Compiler error lines are the project's own text: returned in their own fenced block. A failed
+    // integration's summary quotes target names, paths and messages from the project, so it is
+    // fenced as a tool error; a completed one is returned as JSON without invisible characters.
+    const { buildErrors, ...summary } = responseData;
+    const buildErrorsBlock = Array.isArray(buildErrors) && buildErrors.length > 0
+      ? [{ type: 'text' as const, text: projectOutputText({ buildErrors }) }]
+      : [];
+    if (!result.success) {
+      const failure = toolFailureResult(summary);
+      return { ...failure, content: [...failure.content, ...buildErrorsBlock] };
+    }
+    return { content: [{ type: 'text' as const, text: toolSuccessText(summary) }, ...buildErrorsBlock] };
+  }));
 
   // Apptics Dependency Switcher Tool
   server.registerTool("switch_apptics_dependency", {
@@ -1531,18 +1654,20 @@ It automatically handles:
 - Running pod install when needed
 - Validating the build after switching
 
-Note: SPM is the recommended package manager. Switching from CocoaPods to SPM requires explicit confirmation.`,
+Note: SPM is the recommended package manager. Switching from CocoaPods to SPM requires explicit confirmation.
+
+TRUST: this tool runs \`xcodebuild\` (which executes the project's own Run Script build phases) and, for CocoaPods, \`pod install\` (which evaluates the project's Podfile as Ruby). That is the same code that runs when the developer builds the project in Xcode. Use it only on a project the user trusts as much as building it. If the project came from an untrusted source (a downloaded sample, a repository the user has not reviewed), tell the user that integrating it runs its build scripts and get their go-ahead first.`,
     inputSchema: {
       projectPath: z.string().describe("Absolute path to the iOS Xcode project directory"),
       to: z.enum(["spm", "cocoapods"]).describe("Target dependency manager to switch to"),
       targetNames: z.union([z.literal("all"), z.array(z.string()), z.string()]).optional().describe("List of Xcode targets to switch. Pass \"all\" to switch all targets, or provide specific target names as a string or array."),
       language: z.enum(["swift", "objc"]).optional().describe("Project language. Auto-detected if not provided."),
-      spmProductName: z.string().optional().describe("SPM package product name (e.g., 'AppticsAnalytics'). Defaults to 'AppticsAnalytics' if not specified."),
+      spmProductName: spmProductNameArg.optional().describe("SPM package product name (e.g., 'AppticsAnalytics'). Defaults to 'AppticsAnalytics' if not specified."),
       confirmSpmSwitch: z.boolean().optional().describe("Required confirmation when switching from CocoaPods to SPM (SPM is recommended). Must be true to proceed."),
       verbose: z.boolean().optional().default(false).describe("Enable verbose output"),
       skipBuild: z.boolean().optional().default(false).describe("Skip build validation after switching")
     }
-  }, async ({
+  }, withFencedErrors(async ({
     projectPath,
     to,
     targetNames,
@@ -1563,11 +1688,15 @@ Note: SPM is the recommended package manager. Switching from CocoaPods to SPM re
       skipBuild
     });
 
+    // A failed switch quotes target names and xcodebuild output from the project: fenced.
+    if (!result.success) {
+      return toolFailureResult(result);
+    }
     return {
       content: [{
         type: 'text',
-        text: JSON.stringify(result, null, 2)
+        text: toolSuccessText(result)
       }]
     };
-  });
+  }));
 }

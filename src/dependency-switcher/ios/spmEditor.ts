@@ -4,12 +4,15 @@
 
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { toolEnvironment } from '../../sdk-integration/toolEnvironment';
 import { genId, openProject, getNativeTargets } from '../../sdk-integration/ios/utils';
 import type { IOSLanguage } from './types';
+import { assertValidSpmProductNames } from '../../sdk-integration/injectionGuards';
+import { APPTICS_SPM_REPOSITORY_URL, packageUrlIdentity } from '../../sdk-integration/ios/appticsPackageUrl';
 
 const execFileAsync = promisify(execFile);
 
-const APPTICS_SPM_REPO_URL = 'https://github.com/zoho/Apptics-SP';
+const APPTICS_SPM_REPO_URL = APPTICS_SPM_REPOSITORY_URL;
 const APPTICS_PACKAGE_NAME = 'Apptics';
 /** Used only when the release tags cannot be listed (e.g. offline); resolution still picks the newest 3.x. */
 const APPTICS_SPM_FALLBACK_MINIMUM_VERSION = '3.0.0';
@@ -22,7 +25,13 @@ const APPTICS_SPM_FALLBACK_MINIMUM_VERSION = '3.0.0';
  */
 export async function getAppticsSPMMinimumVersion(): Promise<string> {
   try {
+    // Run from the filesystem root, never the server's working directory: MCP clients start the
+    // server inside the opened folder, and git applies the .git/config of the repository it runs
+    // in (url.<x>.insteadOf, core.sshCommand, credential helpers), which a cloned project controls.
     const { stdout } = await execFileAsync('git', ['ls-remote', '--tags', '--refs', APPTICS_SPM_REPO_URL], {
+      cwd: '/',
+      // No GIT_* from the server's environment (GIT_SSH_COMMAND, GIT_CONFIG_* run commands); none is needed here.
+      env: toolEnvironment({ GIT_TERMINAL_PROMPT: '0', GIT_CEILING_DIRECTORIES: '/' }, ['GIT_']),
       timeout: 30000
     });
     const versions = stdout
@@ -52,6 +61,19 @@ export async function removeAppticsSPMFromProject(
   pbxprojPath: string,
   _spmProductName?: string
 ): Promise<void> {
+  await removeAppticsPackage(pbxprojPath, true);
+}
+
+/**
+ * Remove the Apptics package reference, its products and their build files, but no script phase:
+ * used after a CocoaPods integration, whose own Apptics phase must stay. Saves only if something
+ * was removed.
+ */
+export async function removeAppticsSPMPackage(pbxprojPath: string): Promise<void> {
+  await removeAppticsPackage(pbxprojPath, false);
+}
+
+async function removeAppticsPackage(pbxprojPath: string, withScripts: boolean): Promise<void> {
   const parsed = await openProject(pbxprojPath);
   const objects = parsed.objects;
 
@@ -63,7 +85,7 @@ export async function removeAppticsSPMFromProject(
   deletePackageReferences(objects, packageIds);
   deleteProjectPackageRefs(objects, packageIds);
   deleteProductDependenciesByPackage(objects, packageIds);
-  removeAppticsScripts(objects);
+  if (withScripts) removeAppticsScripts(objects);
 
   await parsed.save();
 }
@@ -77,6 +99,8 @@ export async function addAppticsSPMToProject(
   targetProductMap: Record<string, string[]>,
   _language: IOSLanguage
 ): Promise<void> {
+  // The xcode package writes `productName = <value>;` without quoting or escaping (CWE-94).
+  assertValidSpmProductNames(Object.values(targetProductMap).flat(), 'SPM product name');
   const parsed = await openProject(pbxprojPath);
   const objects = parsed.objects;
   const targetNames = Object.keys(targetProductMap).filter((name) => (targetProductMap[name]?.length ?? 0) > 0);
@@ -116,8 +140,7 @@ function findPackageReferenceIds(objects: any, repoUrl: string): string[] {
   Object.entries(section).forEach(([key, value]) => {
     if (key.endsWith('_comment')) return;
     const entry: any = value;
-    const url = normalize(entry.repositoryURL);
-    if (url === repoUrl) {
+    if (packageUrlIdentity(entry.repositoryURL) === packageUrlIdentity(repoUrl)) {
       ids.push(key);
     }
   });
@@ -156,7 +179,35 @@ function deleteProductDependenciesByPackage(objects: any, packageIds: string[]):
     }
   });
 
-  toRemove.forEach((id) => delete productSection[id]);
+  toRemove.forEach((id) => {
+    delete productSection[id];
+    delete productSection[`${id}_comment`];
+  });
+
+  // The build files Xcode adds to the Frameworks phase for each product (`productRef = <id>`) go
+  // too: left behind they point at a product that no longer exists.
+  const buildFiles = objects.PBXBuildFile ?? {};
+  const removedBuildFiles = new Set<string>();
+  Object.entries(buildFiles).forEach(([key, value]) => {
+    if (key.endsWith('_comment')) return;
+    const productRef = (value as any)?.productRef;
+    if (typeof productRef === 'string' && toRemove.includes(productRef)) removedBuildFiles.add(key);
+  });
+  removedBuildFiles.forEach((id) => {
+    delete buildFiles[id];
+    delete buildFiles[`${id}_comment`];
+  });
+  if (removedBuildFiles.size > 0) {
+    Object.keys(objects)
+      .filter((section) => section.endsWith('BuildPhase'))
+      .forEach((section) => {
+        Object.entries(objects[section] ?? {}).forEach(([key, phase]) => {
+          if (key.endsWith('_comment') || !phase || typeof phase !== 'object') return;
+          const files = (phase as any).files as Array<{ value: string }> | undefined;
+          if (Array.isArray(files)) (phase as any).files = files.filter((file) => !removedBuildFiles.has(file.value));
+        });
+      });
+  }
 
   const nativeTargets = objects.PBXNativeTarget ?? {};
   Object.values(nativeTargets).forEach((target: any) => {
@@ -173,11 +224,13 @@ function removeAppticsScripts(objects: any): void {
   Object.entries(scripts).forEach(([key, value]) => {
     if (key.endsWith('_comment')) return;
     const entry: any = value;
-    const script = normalize(entry.shellScript).toLowerCase();
-    const name = normalize(entry.name).toLowerCase();
-    if (script.includes('apptics') || name.includes('apptics')) {
+    // Only the phase this tool writes, identified by its name. A developer's own phase is kept
+    // even when its script calls Apptics' run script among its own steps, and so is the
+    // "[CP-User] ..." phase CocoaPods manages for a Podfile script_phase.
+    const name = normalize(entry.name).trim().toLowerCase();
+    if (name === 'apptics pre build') {
       idsToDelete.push(key);
-}
+    }
   });
 
   idsToDelete.forEach((id) => delete scripts[id]);
@@ -197,8 +250,7 @@ function ensurePackageReference(objects: any, repoUrl: string, minimumVersion: s
   Object.entries(section).forEach(([key, value]) => {
     if (key.endsWith('_comment')) return;
     const entry: any = value;
-    const url = normalize(entry.repositoryURL);
-    if (url === repoUrl) {
+    if (packageUrlIdentity(entry.repositoryURL) === packageUrlIdentity(repoUrl)) {
       existingId = key;
     }
   });

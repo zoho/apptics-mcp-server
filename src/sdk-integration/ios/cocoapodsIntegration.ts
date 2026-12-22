@@ -8,10 +8,11 @@
 
 import { exec } from 'child_process';
 import { promisify } from 'util';
+import { toolEnvironment, podEnvironment } from '../toolEnvironment';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { fileExists } from './utils';
-import { resolveContainedPath } from '../pathContainment';
+import { assertBuildToolPathsContained, resolveContainedPath, writeContainedFile } from '../pathContainment';
 import { assertSafeBuildPhaseArgs, assertValidPodNames, rubyStringLiteral } from '../injectionGuards';
 import { APPTICS_POST_INSTALL_HOOK_LINES } from './podfilePostInstall';
 import { getMinDeploymentTarget, isVersionAtLeast, normalizeTargets } from './pbxprojUtils';
@@ -21,7 +22,8 @@ import type { ApplePlatform } from './xcodeProjectParser';
 /** AppticsNotificationServiceExtension pod requires platform :ios, '15.0' minimum. */
 const NSE_MIN_IOS = '15.0';
 import { isFileSystemSyncedProject } from './xcodeProjectParser';
-import { editExistingPodfile, type PodfileEditPlan } from './podfileTextEditor';
+import { type PodfileEditPlan } from './podfileTextEditor';
+import { editExistingPodfileVerified } from '../../dependency-switcher/ios/podfileEditor';
 import { getOptionalModules, SKIP_OPTIONAL_PODS_COCOAPODS } from './appticsOptionalModules';
 
 const execAsync = promisify(exec);
@@ -122,6 +124,7 @@ export async function createOrUpdatePodfile(params: {
 
   if (await fileExists(podfilePath)) {
     // The Podfile is the user's Ruby: edit it in place (insert-only) so pins, hooks and sources survive.
+    // Read through the containment helpers (CWE-59) inside editExistingPodfileVerified.
     const minimum = getMinDeploymentTarget(platform);
     const nseVersion = (name: string) => atLeast(podPlatformVersions.get(name) ?? NSE_MIN_IOS, NSE_MIN_IOS);
     const firstMain = [...mainTargetsSet][0];
@@ -143,11 +146,10 @@ export async function createOrUpdatePodfile(params: {
           : [])
       ]
     };
-    const original = await fs.readFile(podfilePath, 'utf-8');
-    const edit = editExistingPodfile(original, plan);
-    if (edit.content !== original) {
-      await fs.writeFile(podfilePath, edit.content, 'utf-8');
-    }
+    // Which targets exist and what they already declare is decided by CocoaPods' own evaluation;
+    // the edited Podfile must evaluate again (no target declared twice, no duplicate Apptics script
+    // phase) or it is put back as it was and the integration stops with the reason.
+    const edit = await editExistingPodfileVerified(podfilePath, plan);
     return {
       success: true,
       podfilePath,
@@ -193,11 +195,9 @@ export async function runPodInstall(params: {
 
   try {
     const cmd = verbose ? 'pod install --repo-update --verbose' : 'pod install --repo-update';
-    const env = {
-      ...process.env,
-      LANG: process.env.LANG ?? 'en_US.UTF-8',
-      LC_ALL: process.env.LC_ALL ?? 'en_US.UTF-8'
-    };
+    const env = podEnvironment();
+    // pod install writes Podfile.lock, Pods/ and the workspace itself, following symlinks (CWE-59).
+    await assertBuildToolPathsContained(projectPath);
     const { stdout } = await execAsync(cmd, { cwd: projectPath, env });
 
     const installedPods = stdout
@@ -457,7 +457,7 @@ function dependencyName(dep: PodDependency): string | undefined {
 
 async function writePodfileJSON(
   podfilePath: string,
-  _cwd: string,
+  projectPath: string,
   podfile: PodfileJSON,
   platform: ApplePlatform,
   deploymentVersion: string
@@ -467,5 +467,5 @@ async function writePodfileJSON(
     podfile.target_definitions[0]?.platform?.[platform === 'macos' ? 'osx' : 'ios'] ||
     deploymentVersion;
   const content = renderPodfile(podfile, platform, version);
-  await fs.writeFile(podfilePath, content, 'utf-8');
+  await writeContainedFile(projectPath, podfilePath, content);
 }
